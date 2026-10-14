@@ -61,7 +61,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, footer: bool) {
     if footer && area.height > 0 {
         draw_footer(buf, Rect::new(area.x, area.bottom() - 1, area.width, 1), app);
     }
-    if app.help {
+    if app.picker.is_some() {
+        draw_picker(buf, area, app, base);
+    } else if app.help {
         draw_help(buf, area, app, base);
     }
 }
@@ -406,6 +408,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     let items = [
         ("q", "quit".to_string()),
         ("h", "help".to_string()),
+        ("s", "sensors".to_string()),
         ("t", "theme".to_string()),
         ("+/-", format!("refresh ({refresh})")),
     ];
@@ -431,6 +434,11 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
 const HELP: &[(&str, &str)] = &[
     ("q / Esc", "quit"),
     ("h / ?", "show or close this help"),
+    ("s", "sensor picker:"),
+    ("  space", "show or hide the sensor"),
+    ("  r", "rename (empty = default label)"),
+    ("  J / K", "move down / up (display order)"),
+    ("  Enter", "save to config    Esc  cancel"),
     ("t", "next theme: btop's, Default, then theme files (saved)"),
     ("+ / -", "refresh interval, 250 ms steps, 0.25-5 s (saved)"),
 ];
@@ -441,8 +449,8 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App, base: Style) {
     let cfg = crate::config::path().to_string_lossy().replacen(&home, "~", 1);
     let notes = [
         format!("config:  {cfg}"),
-        "sensors: --list shows every ID; [[sensor]] entries pick,".to_string(),
-        "         order and rename them (label = \"...\", hidden = true)".to_string(),
+        "sensors: --list shows every ID; the picker writes [[sensor]]".to_string(),
+        "         entries, which can also be edited by hand".to_string(),
     ];
     let keyw = HELP.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
     let content_w = HELP
@@ -470,5 +478,65 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App, base: Style) {
     for n in &notes {
         put(buf, inner, inner.x + 1, y, n, fg);
         y += 1;
+    }
+}
+
+// ---------- sensor picker ----------
+
+fn draw_picker(buf: &mut Buffer, area: Rect, app: &App, base: Style) {
+    let Some(p) = &app.picker else { return };
+    let t = &app.theme;
+    let r = Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(4), area.height.saturating_sub(2));
+    if r.width < 10 || r.height < 4 {
+        return;
+    }
+    Clear.render(r, buf);
+    buf.set_style(r, base);
+    let on = p.items.iter().filter(|i| i.on).count();
+    let inner = draw_box(buf, r, vec![title_span("sensors", t)], Some(format!("{on} shown")), t.hi_fg, t);
+    let hint = if p.rename.is_some() {
+        " type a label · Enter ok · empty = default · Esc cancel "
+    } else {
+        " space show/hide · r rename · J/K move · Enter save · Esc cancel "
+    };
+    put(buf, r, r.x + 2, r.bottom() - 1, hint, Style::new().fg(t.fg));
+
+    let lw = 16usize;
+    let valw = 9usize;
+    let dim = Style::new().fg(t.inactive_fg);
+    let head = format!("     {:<lw$} {:>valw$}  id", "label", "value");
+    put(buf, inner, inner.x + 1, inner.y, &head, Style::new().fg(t.title).add_modifier(Modifier::BOLD));
+
+    let visible = inner.height.saturating_sub(1) as usize;
+    let off = if p.cursor < visible { 0 } else { p.cursor + 1 - visible };
+    for (row, (i, it)) in p.items.iter().enumerate().skip(off).take(visible).enumerate() {
+        let y = inner.y + 1 + row as u16;
+        let sel = i == p.cursor;
+        let fg = if sel { Style::new().fg(t.selected_fg) } else { Style::new().fg(t.fg) };
+        if sel {
+            buf.set_style(Rect::new(inner.x, y, inner.width, 1), Style::new().bg(t.selected_bg));
+        }
+        let mut x = inner.x + 1;
+        let (mark, mark_style) = if it.on { ("[x]", Style::new().fg(OK)) } else { ("[ ]", fg) };
+        put(buf, inner, x, y, mark, mark_style);
+        x += 4;
+        let label = match (&p.rename, sel) {
+            (Some(b), true) => format!("{b}_"),
+            _ => it.shown_label().to_string(),
+        };
+        let label_style = if it.label.is_some() || (sel && p.rename.is_some()) { fg.add_modifier(Modifier::BOLD) } else { fg };
+        put(buf, inner, x, y, &format!("{:<lw$}", trunc(&label, lw)), label_style);
+        x += lw as u16 + 1;
+        let (val, val_style) = match it.sensor {
+            Some(si) => {
+                let s = &app.sensors[si];
+                let v = p.values.get(si).copied().unwrap_or(Reading::Unavailable);
+                (fmt_value(s.kind, v, false), fg)
+            }
+            None => ("missing".to_string(), dim),
+        };
+        put(buf, inner, x, y, &pad_left(&val, valw), val_style);
+        x += valw as u16 + 2;
+        put(buf, inner, x, y, &it.id, fg);
     }
 }

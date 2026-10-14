@@ -1,9 +1,12 @@
 //! App state: what's shown, its history, and the settings keys change.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+
+use ratatui::crossterm::event::KeyEvent;
 
 use crate::config::{self, Config, SensorCfg};
 use crate::header::{self, Header};
+use crate::picker::{Action, Picker};
 use crate::sensors::{self, Kind, Reading, Sensor, is_power_id};
 use crate::theme::{self, Theme};
 use crate::usage::Usage;
@@ -30,6 +33,9 @@ pub struct App {
     pub refresh_ms: u64,
     /// Sparklines on (live) or off (--once).
     pub sparks: bool,
+    /// Config [[sensor]] entries currently applied.
+    pub sensor_cfg: Vec<SensorCfg>,
+    pub picker: Option<Picker>,
     /// Help overlay open.
     pub help: bool,
     /// Last save error, shown in the footer.
@@ -54,6 +60,8 @@ impl App {
             theme: theme::load(&cfg.theme),
             refresh_ms: cfg.refresh_ms,
             sparks,
+            sensor_cfg: cfg.sensors.clone(),
+            picker: None,
             help: false,
             status: None,
         }
@@ -72,6 +80,62 @@ impl App {
                 _ => f64::NAN,
             });
         }
+        if let Some(p) = &mut self.picker {
+            for (v, s) in p.values.iter_mut().zip(&self.sensors) {
+                *v = s.read();
+            }
+        }
+    }
+
+    pub fn open_picker(&mut self) {
+        let shown: Vec<&Row> = self.temps.iter().chain(&self.fans).chain(&self.power).collect();
+        self.picker = Some(Picker::new(&self.sensors, &shown, &self.sensor_cfg));
+    }
+
+    pub fn picker_key(&mut self, k: KeyEvent) {
+        let Some(p) = &mut self.picker else { return };
+        match p.key(k) {
+            Action::Save => self.save_picker(),
+            Action::Cancel => self.picker = None,
+            Action::None => {}
+        }
+    }
+
+    /// Write the picker's list, then re-read the config so what's shown is what was saved.
+    fn save_picker(&mut self) {
+        let Some(p) = &self.picker else { return };
+        let entries = p.entries(&self.sensors);
+        match config::save_sensors(&entries).and_then(|_| config::load()) {
+            Ok(cfg) => {
+                self.reselect(&cfg.sensors);
+                self.picker = None;
+                self.status = None;
+            }
+            Err(e) => self.status = Some(e),
+        }
+    }
+
+    /// Apply new sensor config, keeping history for sensors that stay shown.
+    fn reselect(&mut self, cfg: &[SensorCfg]) {
+        let mut old: HashMap<usize, (Reading, VecDeque<f64>)> = self
+            .temps
+            .drain(..)
+            .chain(self.fans.drain(..))
+            .chain(self.power.drain(..))
+            .map(|r| (r.sensor, (r.value, r.hist)))
+            .collect();
+        let (mut temps, mut fans, mut power) = select(&self.sensors, cfg);
+        for r in temps.iter_mut().chain(fans.iter_mut()).chain(power.iter_mut()) {
+            match old.remove(&r.sensor) {
+                Some((v, h)) => {
+                    r.value = v;
+                    r.hist = h;
+                }
+                None => r.value = self.sensors[r.sensor].read(),
+            }
+        }
+        (self.temps, self.fans, self.power) = (temps, fans, power);
+        self.sensor_cfg = cfg.to_vec();
     }
 
     pub fn change_refresh(&mut self, delta: i64) {

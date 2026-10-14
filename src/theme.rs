@@ -18,6 +18,8 @@ theme[main_bg]="#00"
 theme[main_fg]="#cc"
 theme[title]="#ee"
 theme[hi_fg]="#b54040"
+theme[selected_bg]="#6a2f2f"
+theme[selected_fg]="#ee"
 theme[inactive_fg]="#40"
 theme[meter_bg]="#40"
 theme[cpu_box]="#556d59"
@@ -75,6 +77,8 @@ pub struct Theme {
     pub fg: Color,
     pub title: Color,
     pub hi_fg: Color,
+    pub selected_bg: Color,
+    pub selected_fg: Color,
     pub inactive_fg: Color,
     pub meter_bg: Color,
     pub cpu_box: Color,
@@ -138,6 +142,8 @@ fn build(setting: &str, name: &str, user: &Map) -> Theme {
         fg: must("main_fg"),
         title: must("title"),
         hi_fg: must("hi_fg"),
+        selected_bg: must("selected_bg"),
+        selected_fg: must("selected_fg"),
         inactive_fg: must("inactive_fg"),
         meter_bg: must("meter_bg"),
         cpu_box: must("cpu_box"),

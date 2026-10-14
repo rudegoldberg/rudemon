@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod header;
+mod picker;
 mod sensors;
 mod sysfs;
 mod theme;
@@ -183,6 +184,13 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         if let Event::Key(k) = event::read()?
             && k.kind == KeyEventKind::Press
         {
+            if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                return Ok(());
+            }
+            if app.picker.is_some() {
+                app.picker_key(k);
+                continue;
+            }
             if app.help {
                 match k.code {
                     KeyCode::Char('q') => return Ok(()),
@@ -195,6 +203,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             match k.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                 KeyCode::Char('h' | '?') => app.help = true,
+                KeyCode::Char('s') => app.open_picker(),
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
                 KeyCode::Char('+') | KeyCode::Char('=') => app.change_refresh(config::REFRESH_STEP as i64),
                 KeyCode::Char('-') => app.change_refresh(-(config::REFRESH_STEP as i64)),
