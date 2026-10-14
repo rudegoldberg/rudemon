@@ -1,0 +1,15 @@
+[package]
+name = "rudetop"
+version = "0.1.0"
+edition = "2024"
+description = "Sensor-first, single-screen live terminal view of my own hardware"
+
+[dependencies]
+ratatui = "0.30"
+toml_edit = "0.25"
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
