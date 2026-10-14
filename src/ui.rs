@@ -373,8 +373,8 @@ fn draw_side(buf: &mut Buffer, area: Rect, app: &App, lw: usize) {
             if sparkw > 0 {
                 let grad = &t.cpu;
                 spark(buf, inner, x, y, sparkw, &r.hist, *span, |_, level| grad.at(level));
-                x += sparkw + 1;
             }
+            x = inner.x + 1 + w.saturating_sub(valw);
             let style = match r.value {
                 Reading::Value(_) => fg,
                 _ => Style::new().fg(t.inactive_fg),

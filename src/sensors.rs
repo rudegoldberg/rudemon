@@ -158,7 +158,10 @@ pub fn scan() -> Vec<Sensor> {
                 }
                 _ => (rawd.map(String::from).unwrap_or_else(|| format!("{} temp{n}", c.name)), None),
             };
-            let milli = |f: &str| read_i64(c.dir.join(format!("temp{n}_{f}"))).map(|v| v as f64 / 1000.0);
+            // NVMe reports an unset threshold as 65535 K (65261.85°C); treat that kind of value as absent.
+            let milli = |f: &str| {
+                read_i64(c.dir.join(format!("temp{n}_{f}"))).map(|v| v as f64 / 1000.0).filter(|v| *v < 200.0)
+            };
             out.push(Sensor {
                 id: format!("{chip_id}/temp{n}"),
                 short: format!("{}/temp{n}", c.name),
