@@ -410,12 +410,13 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
         ("h", "help".to_string()),
         ("s", "sensors".to_string()),
         ("t", "theme".to_string()),
-        ("+/-", format!("refresh ({refresh})")),
+        ("y", "copy".to_string()),
+        ("+/-", refresh),
     ];
     let mut x = area.x + 1;
     for (k, d) in items {
         x = put(buf, area, x, area.y, k, key);
-        x = put(buf, area, x, area.y, &format!(" {d}   "), fg);
+        x = put(buf, area, x, area.y, &format!(" {d}  "), fg);
     }
     let note = app.note.as_ref().filter(|(_, at)| at.elapsed().as_secs() < 2).map(|(n, _)| n);
     let right = match (&app.status, note) {
