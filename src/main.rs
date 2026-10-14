@@ -118,6 +118,13 @@ fn once(cfg: &config::Config, color: ColorMode) -> io::Result<()> {
     let mut buf = Buffer::empty(area);
     ui::draw(&mut buf, area, &app, false);
 
+    io::stdout().write_all(buffer_text(&buf, use_color).as_bytes())
+}
+
+/// The buffer as lines of text, with truecolor SGR codes if `color`.
+fn buffer_text(buf: &Buffer, color: bool) -> String {
+    let area = buf.area;
+    let use_color = color;
     let mut out = String::new();
     for y in 0..area.height {
         let mut line = String::new();
@@ -138,7 +145,37 @@ fn once(cfg: &config::Config, color: ColorMode) -> io::Result<()> {
         out.push_str(&line);
         out.push('\n');
     }
-    io::stdout().write_all(out.as_bytes())
+    out
+}
+
+/// Copy the current screen (overlays included) as plain text via OSC 52.
+fn copy_screen(terminal: &DefaultTerminal, app: &mut App) -> io::Result<()> {
+    let size = terminal.size()?;
+    let area = Rect::new(0, 0, size.width, size.height);
+    let mut buf = Buffer::empty(area);
+    ui::draw(&mut buf, area, app, true);
+    let text = buffer_text(&buf, false);
+    let mut out = io::stdout();
+    write!(out, "\x1b]52;c;{}\x07", base64(text.trim_end().as_bytes()))?;
+    out.flush()?;
+    app.note = Some(("screen copied".into(), Instant::now()));
+    Ok(())
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
 }
 
 fn sgr(fg: Color, m: Modifier) -> String {
@@ -186,6 +223,11 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         {
             if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
                 return Ok(());
+            }
+            let renaming = app.picker.as_ref().is_some_and(|p| p.rename.is_some());
+            if k.code == KeyCode::Char('y') && !renaming {
+                copy_screen(terminal, app)?;
+                continue;
             }
             if app.picker.is_some() {
                 app.picker_key(k);

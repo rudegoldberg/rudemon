@@ -38,6 +38,8 @@ pub struct App {
     pub picker: Option<Picker>,
     /// Help overlay open.
     pub help: bool,
+    /// Short-lived footer message (e.g. "screen copied").
+    pub note: Option<(String, std::time::Instant)>,
     /// Last save error, shown in the footer.
     pub status: Option<String>,
 }
@@ -63,6 +65,7 @@ impl App {
             sensor_cfg: cfg.sensors.clone(),
             picker: None,
             help: false,
+            note: None,
             status: None,
         }
     }

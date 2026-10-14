@@ -417,14 +417,22 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
         x = put(buf, area, x, area.y, k, key);
         x = put(buf, area, x, area.y, &format!(" {d}   "), fg);
     }
-    let right = match &app.status {
-        Some(err) => err.clone(),
-        None if t.setting == FOLLOW_BTOP => format!("theme: btop ({})", t.name),
-        None => format!("theme: {}", t.name),
+    let note = app.note.as_ref().filter(|(_, at)| at.elapsed().as_secs() < 2).map(|(n, _)| n);
+    let right = match (&app.status, note) {
+        (Some(err), _) => err.clone(),
+        (None, Some(n)) => n.clone(),
+        _ if t.setting == FOLLOW_BTOP => format!("theme: btop ({})", t.name),
+        _ => format!("theme: {}", t.name),
     };
     let rw = right.chars().count() as u16 + 1;
     if area.right().saturating_sub(rw) > x {
-        let color = if app.status.is_some() { CRIT } else { t.inactive_fg };
+        let color = if app.status.is_some() {
+            CRIT
+        } else if note.is_some() {
+            OK
+        } else {
+            t.inactive_fg
+        };
         put(buf, area, area.right() - rw, area.y, &right, Style::new().fg(color));
     }
 }
@@ -441,6 +449,7 @@ const HELP: &[(&str, &str)] = &[
     ("  Enter", "save to config    Esc  cancel"),
     ("t", "next theme: btop's, Default, then theme files (saved)"),
     ("+ / -", "refresh interval, 250 ms steps, 0.25-5 s (saved)"),
+    ("y", "copy the screen as text to the clipboard (OSC 52)"),
 ];
 
 fn draw_help(buf: &mut Buffer, area: Rect, app: &App, base: Style) {
