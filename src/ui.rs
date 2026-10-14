@@ -6,7 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Widget};
+use ratatui::widgets::{Block, BorderType, Clear, Widget};
 
 use crate::app::{App, Row};
 use crate::sensors::{Kind, Reading, fmt_value};
@@ -60,6 +60,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, footer: bool) {
     draw_sensors(buf, sensors, app);
     if footer && area.height > 0 {
         draw_footer(buf, Rect::new(area.x, area.bottom() - 1, area.width, 1), app);
+    }
+    if app.help {
+        draw_help(buf, area, app, base);
     }
 }
 
@@ -179,7 +182,8 @@ struct URow<'a> {
     label: String,
     frac: f64,
     pct: String,
-    detail: String,
+    /// Shown as "a · b · c", with the first part padded so the first bullets line up.
+    detail: Vec<String>,
     grad: &'a Gradient,
 }
 
@@ -207,7 +211,7 @@ fn usage_rows(app: &App) -> Vec<URow<'_>> {
         detail.push(format!("{:.2} GHz", mhz / 1000.0));
     }
     detail.push(format!("load {:.2} {:.2} {:.2}", u.load[0], u.load[1], u.load[2]));
-    rows.push(URow { label: "cpu".into(), frac: u.cpu_pct / 100.0, pct: pct(u.cpu_pct), detail: detail.join(" · "), grad: &t.cpu });
+    rows.push(URow { label: "cpu".into(), frac: u.cpu_pct / 100.0, pct: pct(u.cpu_pct), detail, grad: &t.cpu });
 
     match &u.gpu {
         Some(Gpu::On { busy, vram_used, vram_total, sclk_mhz }) => {
@@ -215,17 +219,17 @@ fn usage_rows(app: &App) -> Vec<URow<'_>> {
             if let Some(m) = sclk_mhz {
                 d.push(format!("{m:.0} MHz"));
             }
-            rows.push(URow { label: "gpu".into(), frac: busy / 100.0, pct: pct(*busy), detail: d.join(" · "), grad: &t.cpu });
+            rows.push(URow { label: "gpu".into(), frac: busy / 100.0, pct: pct(*busy), detail: d, grad: &t.cpu });
         }
         Some(Gpu::Off) => {
-            rows.push(URow { label: "gpu".into(), frac: 0.0, pct: "off".into(), detail: String::new(), grad: &t.cpu });
+            rows.push(URow { label: "gpu".into(), frac: 0.0, pct: "off".into(), detail: Vec::new(), grad: &t.cpu });
         }
         None => {}
     }
 
-    let mut d = fmt_pair(u.mem_used, u.mem_total);
+    let mut d = vec![fmt_pair(u.mem_used, u.mem_total)];
     if u.swap_total > 0 {
-        d.push_str(&format!(" · swap {}", fmt_pair(u.swap_used, u.swap_total)));
+        d.push(format!("swap {}", fmt_pair(u.swap_used, u.swap_total)));
     }
     let mp = if u.mem_total > 0 { 100.0 * u.mem_used as f64 / u.mem_total as f64 } else { 0.0 };
     rows.push(URow { label: "mem".into(), frac: mp / 100.0, pct: pct(mp), detail: d, grad: &t.used });
@@ -235,7 +239,7 @@ fn usage_rows(app: &App) -> Vec<URow<'_>> {
             label: disk.label.clone(),
             frac: disk.pct / 100.0,
             pct: pct(disk.pct),
-            detail: fmt_pair(disk.used, disk.total),
+            detail: vec![fmt_pair(disk.used, disk.total), disk.fstype.clone()],
             grad: &t.used,
         });
     }
@@ -250,6 +254,7 @@ fn draw_usage(buf: &mut Buffer, area: Rect, app: &App) {
     let w = inner.width.saturating_sub(2) as u32;
     let barw = (w * 38 / 100).clamp(8, 40) as u16;
     let fg = Style::new().fg(t.fg);
+    let first_w = rows.iter().filter_map(|r| r.detail.first()).map(|d| d.chars().count()).max().unwrap_or(0);
     for (i, r) in rows.iter().enumerate() {
         let y = inner.y + i as u16;
         let mut x = inner.x + 1;
@@ -259,7 +264,12 @@ fn draw_usage(buf: &mut Buffer, area: Rect, app: &App) {
         x += barw + 1;
         put(buf, inner, x, y, &pad_left(&r.pct, 4), Style::new().fg(t.title));
         x += 4 + 3;
-        put(buf, inner, x, y, &r.detail, fg);
+        let detail = match r.detail.split_first() {
+            Some((first, rest)) if !rest.is_empty() => format!("{first:<first_w$} · {}", rest.join(" · ")),
+            Some((first, _)) => first.clone(),
+            None => String::new(),
+        };
+        put(buf, inner, x, y, &detail, fg);
     }
 }
 
@@ -393,7 +403,12 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     let fg = Style::new().fg(t.fg);
     let secs = app.refresh_ms as f64 / 1000.0;
     let refresh = if app.refresh_ms % 100 == 0 { format!("{secs:.1}s") } else { format!("{secs:.2}s") };
-    let items = [("q", "quit".to_string()), ("t", "theme".to_string()), ("+/-", format!("refresh ({refresh})"))];
+    let items = [
+        ("q", "quit".to_string()),
+        ("h", "help".to_string()),
+        ("t", "theme".to_string()),
+        ("+/-", format!("refresh ({refresh})")),
+    ];
     let mut x = area.x + 1;
     for (k, d) in items {
         x = put(buf, area, x, area.y, k, key);
@@ -408,5 +423,52 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     if area.right().saturating_sub(rw) > x {
         let color = if app.status.is_some() { CRIT } else { t.inactive_fg };
         put(buf, area, area.right() - rw, area.y, &right, Style::new().fg(color));
+    }
+}
+
+// ---------- help ----------
+
+const HELP: &[(&str, &str)] = &[
+    ("q / Esc", "quit"),
+    ("h / ?", "show or close this help"),
+    ("t", "next theme: btop's, Default, then theme files (saved)"),
+    ("+ / -", "refresh interval, 250 ms steps, 0.25-5 s (saved)"),
+];
+
+fn draw_help(buf: &mut Buffer, area: Rect, app: &App, base: Style) {
+    let t = &app.theme;
+    let home = crate::config::home().to_string_lossy().into_owned();
+    let cfg = crate::config::path().to_string_lossy().replacen(&home, "~", 1);
+    let notes = [
+        format!("config:  {cfg}"),
+        "sensors: --list shows every ID; [[sensor]] entries pick,".to_string(),
+        "         order and rename them (label = \"...\", hidden = true)".to_string(),
+    ];
+    let keyw = HELP.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
+    let content_w = HELP
+        .iter()
+        .map(|(_, d)| keyw + 2 + d.chars().count())
+        .chain(notes.iter().map(|n| n.chars().count()))
+        .max()
+        .unwrap_or(0) as u16;
+    let w = (content_w + 4).min(area.width);
+    let h = (HELP.len() + notes.len() + 3) as u16;
+    let h = h.min(area.height);
+    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    Clear.render(r, buf);
+    buf.set_style(r, base);
+    let inner = draw_box(buf, r, vec![title_span("help", t)], None, t.hi_fg, t);
+    let key = Style::new().fg(t.hi_fg).add_modifier(Modifier::BOLD);
+    let fg = Style::new().fg(t.fg);
+    let mut y = inner.y;
+    for (k, d) in HELP {
+        let x = put(buf, inner, inner.x + 1, y, &format!("{k:<keyw$}"), key);
+        put(buf, inner, x + 2, y, d, fg);
+        y += 1;
+    }
+    y += 1;
+    for n in &notes {
+        put(buf, inner, inner.x + 1, y, n, fg);
+        y += 1;
     }
 }

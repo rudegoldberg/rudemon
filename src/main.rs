@@ -183,8 +183,18 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         if let Event::Key(k) = event::read()?
             && k.kind == KeyEventKind::Press
         {
+            if app.help {
+                match k.code {
+                    KeyCode::Char('q') => return Ok(()),
+                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+                    KeyCode::Char('h' | '?') | KeyCode::Esc => app.help = false,
+                    _ => {}
+                }
+                continue;
+            }
             match k.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('h' | '?') => app.help = true,
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
                 KeyCode::Char('+') | KeyCode::Char('=') => app.change_refresh(config::REFRESH_STEP as i64),
                 KeyCode::Char('-') => app.change_refresh(-(config::REFRESH_STEP as i64)),

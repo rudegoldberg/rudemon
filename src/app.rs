@@ -30,6 +30,8 @@ pub struct App {
     pub refresh_ms: u64,
     /// Sparklines on (live) or off (--once).
     pub sparks: bool,
+    /// Help overlay open.
+    pub help: bool,
     /// Last save error, shown in the footer.
     pub status: Option<String>,
 }
@@ -52,6 +54,7 @@ impl App {
             theme: theme::load(&cfg.theme),
             refresh_ms: cfg.refresh_ms,
             sparks,
+            help: false,
             status: None,
         }
     }

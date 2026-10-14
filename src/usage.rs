@@ -14,6 +14,7 @@ pub enum Gpu {
 
 pub struct Disk {
     pub label: String,
+    pub fstype: String,
     pub used: u64,
     pub total: u64,
     pub pct: f64,
@@ -157,7 +158,7 @@ const REAL_FS: &[&str] = &[
 /// One row per real filesystem (grouped by source device, shortest mountpoint wins).
 fn disks(labels: &[DiskCfg]) -> Vec<Disk> {
     let s = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let mut found: Vec<(String, String)> = Vec::new(); // (source, mountpoint)
+    let mut found: Vec<(String, String, String)> = Vec::new(); // (source, mountpoint, fstype)
     for line in s.lines() {
         let Some((left, right)) = line.split_once(" - ") else { continue };
         let Some(mount) = left.split(' ').nth(4).map(unescape) else { continue };
@@ -166,25 +167,25 @@ fn disks(labels: &[DiskCfg]) -> Vec<Disk> {
         if !REAL_FS.contains(&fstype) || mount.starts_with("/boot") {
             continue;
         }
-        match found.iter_mut().find(|(src, _)| src == source) {
+        match found.iter_mut().find(|(src, _, _)| src == source) {
             Some(entry) => {
                 if mount.len() < entry.1.len() {
                     entry.1 = mount;
                 }
             }
-            None => found.push((source.to_string(), mount)),
+            None => found.push((source.to_string(), mount, fstype.to_string())),
         }
     }
     found
         .into_iter()
-        .filter_map(|(_, mount)| {
+        .filter_map(|(_, mount, fstype)| {
             let (used, total, pct) = statvfs(&mount)?;
             let label = labels
                 .iter()
                 .find(|d| d.mount == mount)
                 .map(|d| d.label.clone())
                 .unwrap_or_else(|| default_disk_label(&mount));
-            Some(Disk { label, used, total, pct })
+            Some(Disk { label, fstype, used, total, pct })
         })
         .collect()
 }
