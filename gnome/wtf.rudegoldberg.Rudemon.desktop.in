@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=rudemon
+Comment=Live view of this machine's sensors and usage
+Exec=@EXEC@
+Icon=wtf.rudegoldberg.Rudemon
+Terminal=false
+Categories=System;Monitor;
+Keywords=sensors;temperature;fans;monitor;
+StartupNotify=true
