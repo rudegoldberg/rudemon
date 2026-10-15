@@ -10,7 +10,8 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 
 use crate::app::{App, Row};
 use crate::sensors::{Kind, Reading, fmt_value};
-use crate::theme::{FOLLOW_BTOP, Gradient, Theme};
+use crate::theme::{Gradient, Theme};
+use crate::picker::Tab;
 use crate::usage::Gpu;
 
 const SPARKS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
@@ -23,18 +24,27 @@ const WARN: Color = Color::Rgb(0xe5, 0xc0, 0x7b);
 const CRIT: Color = Color::Rgb(0xe0, 0x4f, 0x4f);
 const GIB: f64 = 1073741824.0;
 
+/// Boxes that can be turned off in setup: (config id, name in the boxes tab).
+pub const BOXES: &[(&str, &str)] =
+    &[("header", "header"), ("usage", "usage"), ("disks", "disks"), ("temps", "temps"), ("fans_power", "fans · power")];
+
 pub struct Heights {
     pub header: u16,
     pub usage: u16,
+    pub disks: u16,
     pub sensors: u16,
 }
 
-pub fn heights(app: &App) -> Heights {
-    let side = side_rows(app);
-    let sensor_rows = app.temps.len().max(side);
+pub fn heights(app: &App, width: u16) -> Heights {
+    let side = if app.shows("fans_power") { side_rows(app) } else { 0 };
+    let temps = if app.shows("temps") { app.temps.len() } else { 0 };
+    let sensor_rows = temps.max(side);
+    let lines = |rows: usize| if two_col(width) { rows } else { rows * 2 } as u16;
+    let disks = if app.shows("disks") { app.usage.shown_disks().len() } else { 0 };
     Heights {
-        header: 4,
-        usage: 2 + usage_rows(app).len() as u16,
+        header: if app.shows("header") { 4 } else { 0 },
+        usage: if app.shows("usage") { 2 + lines(usage_cells(app).len()) } else { 0 },
+        disks: if disks > 0 { 2 + lines(disks) } else { 0 },
         sensors: if sensor_rows > 0 { 2 + sensor_rows as u16 } else { 0 },
     }
 }
@@ -48,15 +58,18 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, footer: bool) {
     }
     buf.set_style(area, base);
 
-    let h = heights(app);
+    let h = heights(app, area.width);
     let mut y = area.y;
     let header = take(area, &mut y, h.header);
     let usage = take(area, &mut y, h.usage);
+    let disks = take(area, &mut y, h.disks);
     let sensors_h = if footer { area.bottom().saturating_sub(y).saturating_sub(1) } else { h.sensors };
     let sensors = take(area, &mut y, sensors_h);
 
-    draw_header(buf, header, app);
-    draw_usage(buf, usage, app);
+    if header.height > 0 {
+        draw_header(buf, header, app);
+    }
+    draw_meters(buf, usage, disks, app);
     draw_sensors(buf, sensors, app);
     if footer && area.height > 0 {
         draw_footer(buf, Rect::new(area.x, area.bottom() - 1, area.width, 1), app);
@@ -178,14 +191,21 @@ fn draw_header(buf: &mut Buffer, area: Rect, app: &App) {
     put(buf, inner, inner.x + 1, inner.y + 1, &h.hw.join(" · "), fg);
 }
 
-// ---------- usage ----------
+// ---------- usage and disks ----------
 
-struct URow<'a> {
+/// Below this width the usage and disks boxes show one meter per line.
+const TWO_COL_MIN: u16 = 70;
+
+fn two_col(width: u16) -> bool {
+    width >= TWO_COL_MIN
+}
+
+/// One meter: label, bar with the % inside, one value.
+struct Cell<'a> {
     label: String,
     frac: f64,
     pct: String,
-    /// Shown as "a · b · c", with the first part padded so the first bullets line up.
-    detail: Vec<String>,
+    value: String,
     grad: &'a Gradient,
 }
 
@@ -199,79 +219,175 @@ fn fmt_pair(used: u64, total: u64) -> String {
     format!("{us}/{ts}G")
 }
 
+/// Bytes per second, decimal units: "0 B/s", "1.2 MB/s", "120 MB/s".
+fn fmt_rate(b: f64) -> String {
+    let (v, unit) = match b {
+        b if b >= 1e9 => (b / 1e9, "GB/s"),
+        b if b >= 1e6 => (b / 1e6, "MB/s"),
+        b if b >= 1e3 => (b / 1e3, "kB/s"),
+        b => (b, "B/s"),
+    };
+    if v < 10.0 && unit != "B/s" { format!("{v:.1} {unit}") } else { format!("{v:.0} {unit}") }
+}
+
 fn pct(p: f64) -> String {
     format!("{p:.0}%")
 }
 
-fn usage_rows(app: &App) -> Vec<URow<'_>> {
+fn ratio(used: u64, total: u64) -> f64 {
+    if total > 0 { used as f64 / total as f64 } else { 0.0 }
+}
+
+/// Usage rows as (load, memory): cpu | mem, then gpu | vmem.
+fn usage_cells(app: &App) -> Vec<(Cell<'_>, Cell<'_>)> {
     let u = &app.usage;
     let t = &app.theme;
-    let mut rows = Vec::new();
-
-    let mut detail = Vec::new();
-    if let Some(mhz) = u.cpu_mhz {
-        detail.push(format!("{:.2} GHz", mhz / 1000.0));
-    }
-    detail.push(format!("load {:.2} {:.2} {:.2}", u.load[0], u.load[1], u.load[2]));
-    rows.push(URow { label: "cpu".into(), frac: u.cpu_pct / 100.0, pct: pct(u.cpu_pct), detail, grad: &t.cpu });
-
+    let ghz = |mhz: Option<f64>| mhz.map(|m| format!("{:.2} GHz", m / 1000.0)).unwrap_or_default();
+    let cpu = Cell { label: "cpu".into(), frac: u.cpu_pct / 100.0, pct: pct(u.cpu_pct), value: ghz(u.cpu_mhz), grad: &t.cpu };
+    let mf = ratio(u.mem_used, u.mem_total);
+    let mem = Cell { label: "mem".into(), frac: mf, pct: pct(mf * 100.0), value: fmt_pair(u.mem_used, u.mem_total), grad: &t.used };
+    let mut rows = vec![(cpu, mem)];
+    let off = |label: &str, grad| Cell { label: label.into(), frac: 0.0, pct: "off".into(), value: String::new(), grad };
     match &u.gpu {
         Some(Gpu::On { busy, vram_used, vram_total, sclk_mhz }) => {
-            let mut d = vec![fmt_pair(*vram_used, *vram_total)];
-            if let Some(m) = sclk_mhz {
-                d.push(format!("{m:.0} MHz"));
-            }
-            rows.push(URow { label: "gpu".into(), frac: busy / 100.0, pct: pct(*busy), detail: d, grad: &t.cpu });
+            let vf = ratio(*vram_used, *vram_total);
+            rows.push((
+                Cell { label: "gpu".into(), frac: busy / 100.0, pct: pct(*busy), value: ghz(*sclk_mhz), grad: &t.cpu },
+                Cell {
+                    label: "vmem".into(),
+                    frac: vf,
+                    pct: pct(vf * 100.0),
+                    value: fmt_pair(*vram_used, *vram_total),
+                    grad: &t.used,
+                },
+            ));
         }
-        Some(Gpu::Off) => {
-            rows.push(URow { label: "gpu".into(), frac: 0.0, pct: "off".into(), detail: Vec::new(), grad: &t.cpu });
-        }
+        Some(Gpu::Off) => rows.push((off("gpu", &t.cpu), off("vmem", &t.used))),
         None => {}
-    }
-
-    let mut d = vec![fmt_pair(u.mem_used, u.mem_total)];
-    if u.swap_total > 0 {
-        d.push(format!("swap {}", fmt_pair(u.swap_used, u.swap_total)));
-    }
-    let mp = if u.mem_total > 0 { 100.0 * u.mem_used as f64 / u.mem_total as f64 } else { 0.0 };
-    rows.push(URow { label: "mem".into(), frac: mp / 100.0, pct: pct(mp), detail: d, grad: &t.used });
-
-    for disk in &u.disks {
-        rows.push(URow {
-            label: disk.label.clone(),
-            frac: disk.pct / 100.0,
-            pct: pct(disk.pct),
-            detail: vec![fmt_pair(disk.used, disk.total), disk.fstype.clone()],
-            grad: &t.used,
-        });
     }
     rows
 }
 
-fn draw_usage(buf: &mut Buffer, area: Rect, app: &App) {
+/// Disk rows as (I/O, space). The label is on the I/O side only.
+fn disk_cells(app: &App) -> Vec<(Cell<'_>, Cell<'_>)> {
     let t = &app.theme;
-    let inner = draw_box(buf, area, vec![title_span("usage", t)], None, t.mem_box, t);
-    let rows = usage_rows(app);
-    let lw = rows.iter().map(|r| r.label.chars().count()).max().unwrap_or(4).clamp(4, 10);
-    let w = inner.width.saturating_sub(2) as u32;
-    let barw = (w * 38 / 100).clamp(8, 40) as u16;
-    let fg = Style::new().fg(t.fg);
-    let first_w = rows.iter().filter_map(|r| r.detail.first()).map(|d| d.chars().count()).max().unwrap_or(0);
-    for (i, r) in rows.iter().enumerate() {
-        let y = inner.y + i as u16;
-        let mut x = inner.x + 1;
-        put(buf, inner, x, y, &trunc(&r.label, lw), fg);
-        x += lw as u16 + 1;
-        bar(buf, inner, x, y, barw, r.frac, r.grad, t);
-        x += barw + 1;
-        put(buf, inner, x, y, &pad_left(&r.pct, 4), Style::new().fg(t.title));
-        x += 4 + 3;
-        let detail = match r.detail.split_first() {
-            Some((first, rest)) if !rest.is_empty() => format!("{first:<first_w$} · {}", rest.join(" · ")),
-            Some((first, _)) => first.clone(),
-            None => String::new(),
+    app.usage
+        .shown_disks()
+        .into_iter()
+        .map(|(d, label)| {
+            let io = Cell {
+                label,
+                frac: d.io_pct.unwrap_or(0.0) / 100.0,
+                pct: d.io_pct.map(pct).unwrap_or_default(),
+                value: d.io_bps.map(fmt_rate).unwrap_or_default(),
+                grad: &t.cpu,
+            };
+            let space = Cell {
+                label: String::new(),
+                frac: d.pct / 100.0,
+                pct: pct(d.pct),
+                value: fmt_pair(d.used, d.total),
+                grad: &t.used,
+            };
+            (io, space)
+        })
+        .collect()
+}
+
+/// Bar with `text` centered on it: dark on the filled part, normal text on the empty part.
+fn meter(buf: &mut Buffer, clip: Rect, x: u16, y: u16, width: u16, frac: f64, text: &str, grad: &Gradient, t: &Theme) {
+    bar(buf, clip, x, y, width, frac, grad, t);
+    let n = text.chars().count() as u16;
+    if n == 0 || n + 2 > width {
+        return;
+    }
+    let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
+    let filled = (frac * width as f64).round() as u16;
+    let start = (width - n) / 2;
+    for (i, ch) in text.chars().enumerate() {
+        let cell = start + i as u16;
+        let style = if cell < filled {
+            let bg = grad.at(cell as f64 / width.saturating_sub(1).max(1) as f64);
+            Style::new().fg(t.bg.unwrap_or(Color::Black)).bg(bg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(t.title).add_modifier(Modifier::BOLD)
         };
-        put(buf, inner, x, y, &detail, fg);
+        put(buf, clip, x + cell, y, &ch.to_string(), style);
+    }
+}
+
+/// Draws one cell in `w` columns. Returns the bar's (x, width).
+fn draw_cell(buf: &mut Buffer, clip: Rect, x: u16, y: u16, w: u16, lw: u16, vw: u16, c: &Cell, t: &Theme) -> (u16, u16) {
+    let fg = Style::new().fg(t.fg);
+    let mut bx = x;
+    if lw > 0 {
+        put(buf, clip, x, y, &trunc(&c.label, lw as usize), fg);
+        bx += lw + 1;
+    }
+    let bw = (x + w).saturating_sub(bx + 1 + vw);
+    meter(buf, clip, bx, y, bw, c.frac, &c.pct, c.grad, t);
+    put(buf, clip, x + w - vw, y, &pad_left(&c.value, vw as usize), fg);
+    (bx, bw)
+}
+
+/// Usage box (cpu|mem, gpu|vmem) and disks box (I/O | space), sharing column widths so they
+/// read as one table.
+fn draw_meters(buf: &mut Buffer, usage_area: Rect, disks_area: Rect, app: &App) {
+    let t = &app.theme;
+    let usage = usage_cells(app);
+    let disks = disk_cells(app);
+    let all = || usage.iter().chain(disks.iter());
+    let width = |s: &String| s.chars().count() as u16;
+    let lw = all().map(|(l, _)| width(&l.label)).max().unwrap_or(4).clamp(4, 10);
+    let rlw = usage.iter().map(|(_, r)| width(&r.label)).max().unwrap_or(0);
+    let lvw = all().map(|(l, _)| width(&l.value)).max().unwrap_or(0).max(8);
+    let rvw = all().map(|(_, r)| width(&r.value)).max().unwrap_or(0).max(8);
+    let two = two_col(usage_area.width);
+    let sep = Style::new().fg(t.inactive_fg);
+
+    let mut draw_box_rows = |area: Rect, title: &str, rows: &[(Cell, Cell)], right_lw: u16, color: Color| {
+        let inner = draw_box(buf, area, vec![title_span(title, t)], None, color, t);
+        let x = inner.x + 1;
+        let w = inner.width.saturating_sub(2);
+        let mut bars = None;
+        for (i, (l, r)) in rows.iter().enumerate() {
+            if two {
+                let y = inner.y + i as u16;
+                let lw_half = w.saturating_sub(3) / 2;
+                let rx = x + lw_half + 3;
+                let lb = draw_cell(buf, inner, x, y, lw_half, lw, lvw, l, t);
+                put(buf, inner, x + lw_half + 1, y, "│", sep);
+                let rb = draw_cell(buf, inner, rx, y, (x + w).saturating_sub(rx), right_lw, rvw, r, t);
+                bars.get_or_insert((lb, rb));
+            } else {
+                let y = inner.y + 2 * i as u16;
+                let vw = lvw.max(rvw);
+                draw_cell(buf, inner, x, y, w, lw, vw, l, t);
+                // The memory side's label, or blank under a disk's label so the bars line up.
+                draw_cell(buf, inner, x, y + 1, w, lw, vw, r, t);
+            }
+        }
+        bars
+    };
+    if usage_area.height > 0 {
+        draw_box_rows(usage_area, "usage", &usage, rlw, t.mem_box);
+    }
+    if disks_area.height == 0 {
+        return;
+    }
+    // Disks have no label on the space side, but keep the same gap so the bars line up with mem's.
+    let bars = draw_box_rows(disks_area, "disks", &disks, rlw, t.mem_box);
+    // Column names in the top border, over the two bars.
+    if let Some(((lx, lwid), (rx, rwid))) = bars {
+        let style = Style::new().fg(t.title);
+        let title_end = disks_area.x + 10;
+        for (name, bx, bw) in [(" io ", lx, lwid), (" space ", rx, rwid)] {
+            let n = name.chars().count() as u16;
+            let at = bx + bw.saturating_sub(n) / 2;
+            if bw >= n && at > title_end {
+                put(buf, disks_area, at, disks_area.y, name, style);
+            }
+        }
     }
 }
 
@@ -290,8 +406,8 @@ fn draw_sensors(buf: &mut Buffer, area: Rect, app: &App) {
     if area.height == 0 {
         return;
     }
-    let has_temps = !app.temps.is_empty();
-    let has_side = side_rows(app) > 0;
+    let has_temps = app.shows("temps") && !app.temps.is_empty();
+    let has_side = app.shows("fans_power") && side_rows(app) > 0;
     let side: Vec<&Row> = app.fans.iter().chain(app.power.iter()).collect();
     let side_lw = label_width(&side, 3, 8);
     // pad + label + space + spark(6) + space + value(8) + pad, plus borders
@@ -408,7 +524,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     let items = [
         ("q", "quit".to_string()),
         ("h", "help".to_string()),
-        ("s", "sensors".to_string()),
+        ("s", "setup".to_string()),
         ("t", "theme".to_string()),
         ("y", "copy".to_string()),
         ("+/-", refresh),
@@ -422,8 +538,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     let right = match (&app.status, note) {
         (Some(err), _) => err.clone(),
         (None, Some(n)) => n.clone(),
-        _ if t.setting == FOLLOW_BTOP => format!("theme: btop ({})", t.name),
-        _ => format!("theme: {}", t.name),
+        _ => env!("CARGO_PKG_NAME").to_string(),
     };
     let rw = right.chars().count() as u16 + 1;
     if area.right().saturating_sub(rw) > x {
@@ -443,11 +558,12 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
 const HELP: &[(&str, &str)] = &[
     ("q / Esc", "quit"),
     ("h / ?", "show or close this help"),
-    ("s", "sensor picker:"),
-    ("  space", "show or hide the sensor"),
-    ("  r", "rename (empty = default label)"),
-    ("  J / K", "move down / up (display order)"),
-    ("  Enter", "save to config    Esc  cancel"),
+    ("s", "setup: sensors, disks and boxes tabs"),
+    ("  Tab", "switch tab"),
+    ("  space", "show or hide the sensor, disk or box"),
+    ("  r", "rename (empty = default label; not boxes)"),
+    ("  J / K", "move down / up (display order; not boxes)"),
+    ("  Enter", "save all tabs to config    Esc  cancel"),
     ("t", "next theme: btop's, Default, then theme files (saved)"),
     ("+ / -", "refresh interval, 250 ms steps, 0.25-5 s (saved)"),
     ("y", "copy the screen as text to the clipboard (OSC 52)"),
@@ -459,8 +575,8 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App, base: Style) {
     let cfg = crate::config::path().to_string_lossy().replacen(&home, "~", 1);
     let notes = [
         format!("config:  {cfg}"),
-        "sensors: --list shows every ID; the picker writes [[sensor]]".to_string(),
-        "         entries, which can also be edited by hand".to_string(),
+        "sensors: --list shows every ID; setup writes [[sensor]] and".to_string(),
+        "         [[disk]] entries, which can also be edited by hand".to_string(),
     ];
     let keyw = HELP.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
     let content_w = HELP
@@ -491,10 +607,11 @@ fn draw_help(buf: &mut Buffer, area: Rect, app: &App, base: Style) {
     }
 }
 
-// ---------- sensor picker ----------
+// ---------- setup overlay ----------
 
 fn draw_picker(buf: &mut Buffer, area: Rect, app: &App, base: Style) {
-    let Some(p) = &app.picker else { return };
+    let Some(setup) = &app.picker else { return };
+    let p = setup.list();
     let t = &app.theme;
     let r = Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(4), area.height.saturating_sub(2));
     if r.width < 10 || r.height < 4 {
@@ -503,18 +620,35 @@ fn draw_picker(buf: &mut Buffer, area: Rect, app: &App, base: Style) {
     Clear.render(r, buf);
     buf.set_style(r, base);
     let on = p.items.iter().filter(|i| i.on).count();
-    let inner = draw_box(buf, r, vec![title_span("sensors", t)], Some(format!("{on} shown")), t.hi_fg, t);
+    let tab = |name: &str, active: bool| {
+        if active { title_span(name, t) } else { Span::styled(name.to_string(), Style::new().fg(t.inactive_fg)) }
+    };
+    let title = vec![
+        tab("sensors", setup.tab == Tab::Sensors),
+        Span::styled(" · ", Style::new().fg(t.inactive_fg)),
+        tab("disks", setup.tab == Tab::Disks),
+        Span::styled(" · ", Style::new().fg(t.inactive_fg)),
+        tab("boxes", setup.tab == Tab::Boxes),
+    ];
+    let inner = draw_box(buf, r, title, Some(format!("{on} shown")), t.hi_fg, t);
     let hint = if p.rename.is_some() {
         " type a label · Enter ok · empty = default · Esc cancel "
+    } else if setup.tab == Tab::Boxes {
+        " Tab switch · space show/hide · Enter save · Esc cancel "
     } else {
-        " space show/hide · r rename · J/K move · Enter save · Esc cancel "
+        " Tab switch · space show/hide · r rename · J/K move · Enter save · Esc cancel "
     };
     put(buf, r, r.x + 2, r.bottom() - 1, hint, Style::new().fg(t.fg));
 
     let lw = 16usize;
     let valw = 9usize;
     let dim = Style::new().fg(t.inactive_fg);
-    let head = format!("     {:<lw$} {:>valw$}  id", "label", "value");
+    let id_head = match setup.tab {
+        Tab::Sensors => "id",
+        Tab::Disks => "mount",
+        Tab::Boxes => "config id",
+    };
+    let head = format!("     {:<lw$} {:>valw$}  {id_head}", "label", "value");
     put(buf, inner, inner.x + 1, inner.y, &head, Style::new().fg(t.title).add_modifier(Modifier::BOLD));
 
     let visible = inner.height.saturating_sub(1) as usize;
@@ -537,16 +671,22 @@ fn draw_picker(buf: &mut Buffer, area: Rect, app: &App, base: Style) {
         let label_style = if it.label.is_some() || (sel && p.rename.is_some()) { fg.add_modifier(Modifier::BOLD) } else { fg };
         put(buf, inner, x, y, &format!("{:<lw$}", trunc(&label, lw)), label_style);
         x += lw as u16 + 1;
-        let (val, val_style) = match it.sensor {
-            Some(si) => {
+        let (val, val_style, id) = match (setup.tab, it.src) {
+            (Tab::Sensors, Some(si)) => {
                 let s = &app.sensors[si];
-                let v = p.values.get(si).copied().unwrap_or(Reading::Unavailable);
-                (fmt_value(s.kind, v, false), fg)
+                let v = setup.values.get(si).copied().unwrap_or(Reading::Unavailable);
+                (fmt_value(s.kind, v, false), fg, it.id.clone())
             }
-            None => ("missing".to_string(), dim),
+            // Disks are rescanned every tick, so the index can go stale if a mount changes.
+            (Tab::Disks, Some(di)) => match app.usage.disks.get(di).filter(|d| d.mount == it.id) {
+                Some(d) => (fmt_pair(d.used, d.total), fg, format!("{} · {}", it.id, d.fstype)),
+                None => ("—".to_string(), dim, it.id.clone()),
+            },
+            (Tab::Boxes, Some(_)) => (String::new(), fg, it.id.clone()),
+            (_, None) => ("missing".to_string(), dim, it.id.clone()),
         };
         put(buf, inner, x, y, &pad_left(&val, valw), val_style);
         x += valw as u16 + 2;
-        put(buf, inner, x, y, &it.id, fg);
+        put(buf, inner, x, y, &id, fg);
     }
 }

@@ -22,9 +22,9 @@ use ratatui::style::{Color, Modifier};
 use app::App;
 
 const USAGE: &str = "\
-rudetop - sensor-first live view of this machine's hardware
+rudemon - sensor-first live view of this machine's hardware
 
-usage: rudetop [--once [--color=auto|always|never]] [--list]
+usage: rudemon [--once [--color=auto|always|never]] [--list]
 
   (none)      live TUI
   --once      print one snapshot to stdout and exit
@@ -33,7 +33,7 @@ usage: rudetop [--once [--color=auto|always|never]] [--list]
   -h, --help  this help
   -V          version
 
-config: ~/.config/rudetop/config.toml";
+config: ~/.config/rudemon/config.toml";
 
 #[derive(PartialEq)]
 enum Mode {
@@ -64,11 +64,11 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "-V" | "--version" => {
-                println!("rudetop {}", env!("CARGO_PKG_VERSION"));
+                println!("rudemon {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("rudetop: unknown argument '{other}' (see --help)");
+                eprintln!("rudemon: unknown argument '{other}' (see --help)");
                 return ExitCode::from(2);
             }
         }
@@ -82,7 +82,7 @@ fn main() -> ExitCode {
     let cfg = match config::load() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("rudetop: {e}");
+            eprintln!("rudemon: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -94,7 +94,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rudetop: {e}");
+            eprintln!("rudemon: {e}");
             ExitCode::FAILURE
         }
     }
@@ -113,8 +113,8 @@ fn once(cfg: &config::Config, color: ColorMode) -> io::Result<()> {
         ColorMode::Auto => tty,
     };
     let width = if tty { ratatui::crossterm::terminal::size().map_or(80, |s| s.0) } else { 80 };
-    let h = ui::heights(&app);
-    let area = Rect::new(0, 0, width, h.header + h.usage + h.sensors);
+    let h = ui::heights(&app, width);
+    let area = Rect::new(0, 0, width, h.header + h.usage + h.disks + h.sensors);
     let mut buf = Buffer::empty(area);
     ui::draw(&mut buf, area, &app, false);
 
@@ -224,7 +224,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
                 return Ok(());
             }
-            let renaming = app.picker.as_ref().is_some_and(|p| p.rename.is_some());
+            let renaming = app.picker.as_ref().is_some_and(|p| p.renaming());
             if k.code == KeyCode::Char('y') && !renaming {
                 copy_screen(terminal, app)?;
                 continue;

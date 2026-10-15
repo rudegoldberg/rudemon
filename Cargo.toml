@@ -1,5 +1,5 @@
 [package]
-name = "rudetop"
+name = "rudemon"
 version = "0.1.0"
 edition = "2024"
 description = "Sensor-first, single-screen live terminal view of my own hardware"

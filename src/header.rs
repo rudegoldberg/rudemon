@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 
 use crate::sensors::model_short;
-use crate::sysfs::{drm_cards, file_name, list_dir, read_str, read_u64};
+use crate::sysfs::{drm_cards, file_name, is_suspended, list_dir, read_str, read_u64};
 
 const GIB: f64 = 1073741824.0;
 
@@ -39,7 +39,9 @@ pub fn read() -> Header {
                 .find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string()))
         })
         .unwrap_or_else(|| "Linux".into());
+    // "6.12.0-211.65.1.el10_2.x86_64" → "6.12.0-211.65.1.el10_2"
     let kernel = read_str("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let kernel = kernel.strip_suffix(&format!(".{}", std::env::consts::ARCH)).unwrap_or(&kernel).to_string();
 
     let (cpu, igpu) = cpu();
     let mut hw = vec![cpu];
@@ -116,12 +118,7 @@ fn cpu() -> (String, Option<String>) {
     for sep in [" w/ ", " with "] {
         if let Some(i) = name.find(sep) {
             let g = name[i + sep.len()..].trim();
-            // "Radeon 780M Graphics" → "Radeon 780M", but keep "Radeon Graphics" as is.
-            let g = match g.strip_suffix(" Graphics") {
-                Some(s) if s.split_whitespace().count() >= 2 => s,
-                _ => g,
-            };
-            igpu = Some(g.to_string());
+            igpu = Some(clean_gpu(g));
             name.truncate(i);
             break;
         }
@@ -136,22 +133,62 @@ fn cpu() -> (String, Option<String>) {
     (format!("{} {cores}C/{threads}T", name.join(" ")), igpu)
 }
 
-/// (header GPU text, VRAM carve-out bytes to add to RAM).
-fn gpu(igpu: Option<String>) -> (Option<String>, u64) {
-    let cards = drm_cards();
-    if let Some(g) = igpu {
-        let vram = cards.iter().find_map(|d| read_u64(d.join("mem_info_vram_total"))).unwrap_or(0);
-        let s = if vram > 0 { format!("{g} {}", gib(vram)) } else { g };
-        return (Some(s), vram);
+/// "AMD Radeon 780M Graphics" → "Radeon 780M", but keep "Radeon Graphics" as is.
+fn clean_gpu(g: &str) -> String {
+    let g = g.trim();
+    let g = g.strip_prefix("AMD ").unwrap_or(g);
+    match g.strip_suffix(" Graphics") {
+        Some(s) if s.split_whitespace().count() >= 2 => s.to_string(),
+        _ => g.to_string(),
     }
-    let boot = cards.iter().find(|d| read_str(d.join("boot_vga")).as_deref() == Some("1"));
-    let Some(card) = boot.or(cards.first()) else { return (None, 0) };
-    let id = |f: &str| read_str(card.join(f)).and_then(|v| u16::from_str_radix(v.trim_start_matches("0x"), 16).ok());
-    let name = match (id("vendor"), id("device")) {
-        (Some(v), Some(d)) => pci_name(v, d),
-        _ => None,
+}
+
+/// (header GPU text, VRAM carve-out bytes to add to RAM). Every GPU, boot GPU first, joined
+/// with " + ". `igpu` is the APU's GPU as named in the CPU string; its VRAM is the carve-out.
+fn gpu(igpu: Option<String>) -> (Option<String>, u64) {
+    let mut cards = drm_cards();
+    cards.sort_by_key(|d| read_str(d.join("boot_vga")).as_deref() != Some("1"));
+    let mut names = Vec::new();
+    let mut vrams = Vec::new();
+    for card in &cards {
+        let id = |f: &str| read_str(card.join(f)).and_then(|v| u16::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        let (Some(v), Some(d)) = (id("vendor"), id("device")) else { continue };
+        let Some(name) = amdgpu_name(v, d, id("revision")).or_else(|| pci_name(v, d)) else { continue };
+        // Reading memory info from a suspended dGPU would wake it.
+        let vram = if is_suspended(card) { None } else { read_u64(card.join("mem_info_vram_total")) };
+        names.push(match vram {
+            Some(b) => format!("{name} {}", gib(b)),
+            None => name.clone(),
+        });
+        vrams.push((name, vram));
+    }
+    let carveout = match &igpu {
+        Some(g) => vrams
+            .iter()
+            .find(|(n, v)| n == g && v.is_some())
+            .or_else(|| vrams.iter().find(|(_, v)| v.is_some()))
+            .and_then(|(_, v)| *v)
+            .unwrap_or(0),
+        None => 0,
     };
-    (name, 0)
+    if names.is_empty() {
+        names.extend(igpu);
+    }
+    ((!names.is_empty()).then(|| names.join(" + ")), carveout)
+}
+
+/// Marketing name from libdrm's amdgpu.ids, keyed by device and revision (AMD only).
+fn amdgpu_name(vendor: u16, device: u16, revision: Option<u16>) -> Option<String> {
+    if vendor != 0x1002 {
+        return None;
+    }
+    let text = fs::read_to_string("/usr/share/libdrm/amdgpu.ids").ok()?;
+    let key = (format!("{device:04X}"), format!("{:02X}", revision?));
+    text.lines().filter(|l| !l.starts_with('#')).find_map(|l| {
+        let mut f = l.splitn(3, ',').map(str::trim);
+        let (d, r, name) = (f.next()?, f.next()?, f.next()?);
+        (d.eq_ignore_ascii_case(&key.0) && r.eq_ignore_ascii_case(&key.1)).then(|| clean_gpu(name))
+    })
 }
 
 /// Device name from pci.ids (no lspci, and nothing that could wake a suspended device).
@@ -180,6 +217,10 @@ fn pci_name(vendor: u16, device: u16) -> Option<String> {
                 && a < b
             {
                 return Some(n[a + 1..b].to_string());
+            }
+            // "Haswell-ULT Integrated Graphics Controller" → "Haswell-ULT iGPU"
+            if let Some(s) = n.strip_suffix(" Integrated Graphics Controller") {
+                return Some(format!("{s} iGPU"));
             }
             return Some(n.to_string());
         }

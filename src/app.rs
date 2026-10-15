@@ -6,7 +6,7 @@ use ratatui::crossterm::event::KeyEvent;
 
 use crate::config::{self, Config, SensorCfg};
 use crate::header::{self, Header};
-use crate::picker::{Action, Picker};
+use crate::picker::{Action, Setup};
 use crate::sensors::{self, Kind, Reading, Sensor, is_power_id};
 use crate::theme::{self, Theme};
 use crate::usage::Usage;
@@ -35,7 +35,10 @@ pub struct App {
     pub sparks: bool,
     /// Config [[sensor]] entries currently applied.
     pub sensor_cfg: Vec<SensorCfg>,
-    pub picker: Option<Picker>,
+    /// Box ids turned off in setup.
+    pub hidden_boxes: Vec<String>,
+    /// Setup overlay (sensors, disks and boxes tabs) while open.
+    pub picker: Option<Setup>,
     /// Help overlay open.
     pub help: bool,
     /// Short-lived footer message (e.g. "screen copied").
@@ -63,6 +66,7 @@ impl App {
             refresh_ms: cfg.refresh_ms,
             sparks,
             sensor_cfg: cfg.sensors.clone(),
+            hidden_boxes: cfg.hidden_boxes.clone(),
             picker: None,
             help: false,
             note: None,
@@ -92,7 +96,14 @@ impl App {
 
     pub fn open_picker(&mut self) {
         let shown: Vec<&Row> = self.temps.iter().chain(&self.fans).chain(&self.power).collect();
-        self.picker = Some(Picker::new(&self.sensors, &shown, &self.sensor_cfg));
+        self.picker = Some(Setup::new(
+            &self.sensors,
+            &shown,
+            &self.sensor_cfg,
+            &self.usage.disks,
+            &self.usage.disk_cfg,
+            &self.hidden_boxes,
+        ));
     }
 
     pub fn picker_key(&mut self, k: KeyEvent) {
@@ -104,13 +115,21 @@ impl App {
         }
     }
 
-    /// Write the picker's list, then re-read the config so what's shown is what was saved.
+    /// Write both tabs' lists, then re-read the config so what's shown is what was saved.
     fn save_picker(&mut self) {
         let Some(p) = &self.picker else { return };
-        let entries = p.entries(&self.sensors);
-        match config::save_sensors(&entries).and_then(|_| config::load()) {
+        let sensors = p.sensors.entries(&self.sensors);
+        let disks = p.disks.disk_entries();
+        let boxes = p.hidden_boxes();
+        let saved = config::save_sensors(&sensors)
+            .and_then(|_| config::save_disks(&disks))
+            .and_then(|_| config::save_boxes(&boxes))
+            .and_then(|_| config::load());
+        match saved {
             Ok(cfg) => {
+                self.hidden_boxes = cfg.hidden_boxes;
                 self.reselect(&cfg.sensors);
+                self.usage.disk_cfg = cfg.disks;
                 self.picker = None;
                 self.status = None;
             }
@@ -141,6 +160,11 @@ impl App {
         self.sensor_cfg = cfg.to_vec();
     }
 
+    /// False when the box (an id from `ui::BOXES`) is turned off in setup.
+    pub fn shows(&self, id: &str) -> bool {
+        !self.hidden_boxes.iter().any(|h| h == id)
+    }
+
     pub fn change_refresh(&mut self, delta: i64) {
         let v = (self.refresh_ms as i64 + delta).clamp(config::REFRESH_MIN as i64, config::REFRESH_MAX as i64) as u64;
         if v != self.refresh_ms {
@@ -153,6 +177,9 @@ impl App {
         let names = theme::names();
         let i = names.iter().position(|n| *n == self.theme.setting).map_or(0, |i| (i + 1) % names.len());
         self.theme = theme::load(&names[i]);
+        let t = &self.theme;
+        let note = if t.setting == theme::FOLLOW_BTOP { format!("theme: btop ({})", t.name) } else { format!("theme: {}", t.name) };
+        self.note = Some((note, std::time::Instant::now()));
         self.save();
     }
 

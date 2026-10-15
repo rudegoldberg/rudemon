@@ -328,7 +328,7 @@ pub fn fmt_value(kind: Kind, r: Reading, precise: bool) -> String {
     }
 }
 
-/// `rudetop --list`
+/// `rudemon --list`
 pub fn print_list() {
     let sensors = scan();
     let mut rows: Vec<[String; 6]> = vec![[

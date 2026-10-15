@@ -1,4 +1,4 @@
-//! ~/.config/rudetop/config.toml
+//! ~/.config/rudemon/config.toml
 
 use std::fs;
 use std::io::ErrorKind;
@@ -20,7 +20,8 @@ pub struct SensorCfg {
 #[derive(Clone)]
 pub struct DiskCfg {
     pub mount: String,
-    pub label: String,
+    pub label: Option<String>,
+    pub hidden: bool,
 }
 
 pub struct Config {
@@ -28,11 +29,19 @@ pub struct Config {
     pub theme: String,
     pub sensors: Vec<SensorCfg>,
     pub disks: Vec<DiskCfg>,
+    /// Box ids turned off in setup (see `ui::BOXES`).
+    pub hidden_boxes: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { refresh_ms: 1000, theme: "btop".into(), sensors: Vec::new(), disks: Vec::new() }
+        Config {
+            refresh_ms: 1000,
+            theme: "btop".into(),
+            sensors: Vec::new(),
+            disks: Vec::new(),
+            hidden_boxes: Vec::new(),
+        }
     }
 }
 
@@ -45,7 +54,7 @@ pub fn path() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"));
-    base.join("rudetop").join("config.toml")
+    base.join("rudemon").join("config.toml")
 }
 
 pub fn clamp_refresh(ms: u64) -> u64 {
@@ -70,6 +79,9 @@ pub fn load() -> Result<Config, String> {
     if let Some(v) = doc.get("theme").and_then(|i| i.as_str()) {
         cfg.theme = v.to_string();
     }
+    if let Some(arr) = doc.get("hidden_boxes").and_then(|i| i.as_array()) {
+        cfg.hidden_boxes = arr.iter().filter_map(|v| v.as_str()).map(String::from).collect();
+    }
     if let Some(arr) = doc.get("sensor").and_then(|i| i.as_array_of_tables()) {
         for t in arr.iter() {
             let Some(id) = t.get("id").and_then(|i| i.as_str()) else { continue };
@@ -82,11 +94,12 @@ pub fn load() -> Result<Config, String> {
     }
     if let Some(arr) = doc.get("disk").and_then(|i| i.as_array_of_tables()) {
         for t in arr.iter() {
-            let mount = t.get("mount").and_then(|i| i.as_str());
-            let label = t.get("label").and_then(|i| i.as_str());
-            if let (Some(mount), Some(label)) = (mount, label) {
-                cfg.disks.push(DiskCfg { mount: mount.to_string(), label: label.to_string() });
-            }
+            let Some(mount) = t.get("mount").and_then(|i| i.as_str()) else { continue };
+            cfg.disks.push(DiskCfg {
+                mount: mount.to_string(),
+                label: t.get("label").and_then(|i| i.as_str()).map(String::from),
+                hidden: t.get("hidden").and_then(|i| i.as_bool()).unwrap_or(false),
+            });
         }
     }
     Ok(cfg)
@@ -100,21 +113,41 @@ pub fn save_settings(refresh_ms: u64, theme: &str) -> Result<(), String> {
     write_doc(&doc)
 }
 
-/// One [[sensor]] entry as the picker wants it written.
+/// Write hidden_boxes (removed when empty), keeping everything else as is.
+pub fn save_boxes(hidden: &[String]) -> Result<(), String> {
+    let mut doc = read_doc()?.unwrap_or_default();
+    if hidden.is_empty() {
+        doc.remove("hidden_boxes");
+    } else {
+        doc["hidden_boxes"] = value(hidden.iter().map(String::as_str).collect::<toml_edit::Array>());
+    }
+    write_doc(&doc)
+}
+
+/// One [[sensor]] or [[disk]] entry as the setup overlay wants it written.
 pub struct SaveEntry {
+    /// Sensor id or disk mount.
     pub id: String,
-    /// IDs an existing entry may use for this sensor (long and short form).
+    /// Values an existing entry may use for this item (a sensor's long and short form).
     pub aliases: Vec<String>,
     pub label: Option<String>,
     pub hidden: bool,
 }
 
-/// Replace the [[sensor]] list. Existing entries are reused (comments above them move with them),
-/// and the sensor block stays where it was relative to other tables.
 pub fn save_sensors(entries: &[SaveEntry]) -> Result<(), String> {
+    save_list("sensor", "id", entries)
+}
+
+pub fn save_disks(entries: &[SaveEntry]) -> Result<(), String> {
+    save_list("disk", "mount", entries)
+}
+
+/// Replace the [[key]] list, matching entries on `field`. Existing entries are reused (comments
+/// above them move with them), and the block stays where it was relative to other tables.
+fn save_list(key: &str, field: &str, entries: &[SaveEntry]) -> Result<(), String> {
     let mut doc = read_doc()?.unwrap_or_default();
     let old: Vec<Table> = doc
-        .get("sensor")
+        .get(key)
         .and_then(|i| i.as_array_of_tables())
         .map(|a| a.iter().cloned().collect())
         .unwrap_or_default();
@@ -122,7 +155,7 @@ pub fn save_sensors(entries: &[SaveEntry]) -> Result<(), String> {
     let mut tables = Vec::new();
     for e in entries {
         let found = (0..old.len()).find(|&j| {
-            !used[j] && old[j].get("id").and_then(|v| v.as_str()).is_some_and(|id| e.aliases.iter().any(|a| a == id))
+            !used[j] && old[j].get(field).and_then(|v| v.as_str()).is_some_and(|id| e.aliases.iter().any(|a| a == id))
         });
         let mut t = match found {
             Some(j) => {
@@ -131,8 +164,8 @@ pub fn save_sensors(entries: &[SaveEntry]) -> Result<(), String> {
             }
             None => Table::new(),
         };
-        if t.get("id").and_then(|v| v.as_str()) != Some(e.id.as_str()) {
-            t["id"] = value(e.id.as_str());
+        if t.get(field).and_then(|v| v.as_str()) != Some(e.id.as_str()) {
+            t[field] = value(e.id.as_str());
         }
         match &e.label {
             Some(l) if t.get("label").and_then(|v| v.as_str()) != Some(l.as_str()) => t["label"] = value(l.as_str()),
@@ -153,12 +186,12 @@ pub fn save_sensors(entries: &[SaveEntry]) -> Result<(), String> {
     enum Slot {
         Table(String),
         Aot(String, usize),
-        Sensors,
+        List,
     }
     let mut order: Vec<(isize, Slot)> = Vec::new();
     for (k, item) in doc.as_table().iter() {
         match item {
-            _ if k == "sensor" => {}
+            _ if k == key => {}
             Item::Table(t) => order.push((t.position().unwrap_or(isize::MAX), Slot::Table(k.to_string()))),
             Item::ArrayOfTables(a) => {
                 for (i, t) in a.iter().enumerate() {
@@ -169,7 +202,7 @@ pub fn save_sensors(entries: &[SaveEntry]) -> Result<(), String> {
         }
     }
     let anchor = old.iter().filter_map(|t| t.position()).min().unwrap_or(isize::MAX);
-    order.push((anchor, Slot::Sensors));
+    order.push((anchor, Slot::List));
     order.sort_by_key(|o| o.0);
     let mut pos = 1;
     for (_, slot) in &order {
@@ -186,7 +219,7 @@ pub fn save_sensors(entries: &[SaveEntry]) -> Result<(), String> {
                 }
                 pos += 1;
             }
-            Slot::Sensors => {
+            Slot::List => {
                 for t in tables.iter_mut() {
                     t.set_position(Some(pos));
                     pos += 1;
@@ -195,13 +228,13 @@ pub fn save_sensors(entries: &[SaveEntry]) -> Result<(), String> {
         }
     }
     if tables.is_empty() {
-        doc.remove("sensor");
+        doc.remove(key);
     } else {
         let mut aot = ArrayOfTables::new();
         for t in tables {
             aot.push(t);
         }
-        doc["sensor"] = Item::ArrayOfTables(aot);
+        doc[key] = Item::ArrayOfTables(aot);
     }
     write_doc(&doc)
 }

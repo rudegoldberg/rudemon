@@ -1,8 +1,10 @@
 //! CPU, GPU, memory and disk usage, sampled once per tick.
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::config::DiskCfg;
 use crate::sysfs::{drm_cards, is_suspended, list_dir, read_i64, read_str, read_u64};
@@ -12,12 +14,21 @@ pub enum Gpu {
     On { busy: f64, vram_used: u64, vram_total: u64, sclk_mhz: Option<f64> },
 }
 
+/// A filesystem the row rule found. `label` is the default; config may rename, hide or reorder it.
 pub struct Disk {
+    pub mount: String,
     pub label: String,
+    /// Block device name in /proc/diskstats (nvme0n1p6, dm-0, sdb).
+    pub dev: String,
     pub fstype: String,
     pub used: u64,
     pub total: u64,
     pub pct: f64,
+    /// Time the device was busy with I/O since the last sample, as % (iostat's %util).
+    /// None until there are two samples.
+    pub io_pct: Option<f64>,
+    /// Read + write bytes per second since the last sample.
+    pub io_bps: Option<f64>,
 }
 
 pub struct Usage {
@@ -25,7 +36,10 @@ pub struct Usage {
     freq_paths: Vec<PathBuf>,
     gpu_dev: Option<PathBuf>,
     sclk_path: Option<PathBuf>,
-    disk_labels: Vec<DiskCfg>,
+    /// Per device: (io_ticks ms, sectors read + written, when) at the last sample.
+    prev_io: HashMap<String, (u64, u64, Instant)>,
+    /// Config [[disk]] entries currently applied.
+    pub disk_cfg: Vec<DiskCfg>,
 
     pub cpu_pct: f64,
     pub cpu_mhz: Option<f64>,
@@ -35,11 +49,12 @@ pub struct Usage {
     pub mem_total: u64,
     pub swap_used: u64,
     pub swap_total: u64,
+    /// Every filesystem the row rule finds, shown or not.
     pub disks: Vec<Disk>,
 }
 
 impl Usage {
-    pub fn new(disk_labels: &[DiskCfg]) -> Usage {
+    pub fn new(disk_cfg: &[DiskCfg]) -> Usage {
         let freq_paths = list_dir("/sys/devices/system/cpu")
             .into_iter()
             .map(|p| p.join("cpufreq/scaling_cur_freq"))
@@ -54,7 +69,8 @@ impl Usage {
             freq_paths,
             gpu_dev,
             sclk_path,
-            disk_labels: disk_labels.to_vec(),
+            prev_io: HashMap::new(),
+            disk_cfg: disk_cfg.to_vec(),
             cpu_pct: 0.0,
             cpu_mhz: None,
             load: [0.0; 3],
@@ -108,7 +124,39 @@ impl Usage {
         self.swap_total = st;
         self.swap_used = su;
 
-        self.disks = disks(&self.disk_labels);
+        self.disks = disks();
+        let now = Instant::now();
+        let stats = diskstats();
+        for d in &mut self.disks {
+            let Some(&(ticks, sectors)) = stats.get(&d.dev) else { continue };
+            if let Some(&(pt, ps, at)) = self.prev_io.get(&d.dev) {
+                let secs = now.duration_since(at).as_secs_f64();
+                if secs > 0.0 {
+                    d.io_pct = Some((ticks.saturating_sub(pt) as f64 / 10.0 / secs).min(100.0));
+                    d.io_bps = Some(sectors.saturating_sub(ps) as f64 * 512.0 / secs);
+                }
+            }
+        }
+        self.prev_io = stats.into_iter().map(|(dev, (t, s))| (dev, (t, s, now))).collect();
+    }
+
+    /// Disk rows with their labels: config order first (hidden ones dropped), then the rest.
+    pub fn shown_disks(&self) -> Vec<(&Disk, String)> {
+        let mut used = vec![false; self.disks.len()];
+        let mut out = Vec::new();
+        for c in &self.disk_cfg {
+            let Some(i) = (0..self.disks.len()).find(|&i| !used[i] && self.disks[i].mount == c.mount) else { continue };
+            used[i] = true;
+            if !c.hidden {
+                out.push((&self.disks[i], c.label.clone().unwrap_or_else(|| self.disks[i].label.clone())));
+            }
+        }
+        for (i, d) in self.disks.iter().enumerate() {
+            if !used[i] {
+                out.push((d, d.label.clone()));
+            }
+        }
+        out
     }
 }
 
@@ -150,13 +198,25 @@ fn swaps() -> (u64, u64) {
     (total, used)
 }
 
+/// Per device: (io_ticks ms, sectors read + written) from /proc/diskstats.
+fn diskstats() -> HashMap<String, (u64, u64)> {
+    let s = fs::read_to_string("/proc/diskstats").unwrap_or_default();
+    s.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let n = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok());
+            Some((f.get(2)?.to_string(), (n(12)?, n(5)? + n(9)?)))
+        })
+        .collect()
+}
+
 const REAL_FS: &[&str] = &[
     "btrfs", "ext2", "ext3", "ext4", "xfs", "vfat", "exfat", "f2fs", "ntfs", "ntfs3", "fuseblk", "zfs", "bcachefs",
     "jfs",
 ];
 
 /// One row per real filesystem (grouped by source device, shortest mountpoint wins).
-fn disks(labels: &[DiskCfg]) -> Vec<Disk> {
+fn disks() -> Vec<Disk> {
     let s = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let mut found: Vec<(String, String, String)> = Vec::new(); // (source, mountpoint, fstype)
     for line in s.lines() {
@@ -178,14 +238,12 @@ fn disks(labels: &[DiskCfg]) -> Vec<Disk> {
     }
     found
         .into_iter()
-        .filter_map(|(_, mount, fstype)| {
+        .filter_map(|(source, mount, fstype)| {
             let (used, total, pct) = statvfs(&mount)?;
-            let label = labels
-                .iter()
-                .find(|d| d.mount == mount)
-                .map(|d| d.label.clone())
-                .unwrap_or_else(|| default_disk_label(&mount));
-            Some(Disk { label, fstype, used, total, pct })
+            let label = default_disk_label(&mount);
+            // "/dev/mapper/vg-root" → "dm-0"
+            let dev = fs::canonicalize(&source).map(|p| crate::sysfs::file_name(&p)).unwrap_or_default();
+            Some(Disk { mount, label, dev, fstype, used, total, pct, io_pct: None, io_bps: None })
         })
         .collect()
 }

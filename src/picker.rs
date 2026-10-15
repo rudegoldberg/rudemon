@@ -1,22 +1,112 @@
-//! Sensor picker overlay: toggle, rename and reorder every sensor, saved to config.
+//! Setup overlay: a sensors tab and a disks tab, each a list to toggle, rename and reorder,
+//! saved to config together.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::Row;
-use crate::config::{SaveEntry, SensorCfg};
+use crate::config::{DiskCfg, SaveEntry, SensorCfg};
 use crate::sensors::{Kind, Reading, Sensor, is_power_id};
+use crate::usage::Disk;
 
 const MAX_LABEL: usize = 24;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tab {
+    Sensors,
+    Disks,
+    Boxes,
+}
+
+pub struct Setup {
+    pub tab: Tab,
+    pub sensors: Picker,
+    pub disks: Picker,
+    /// One item per box in `ui::BOXES` order; only toggled, never renamed or moved.
+    pub boxes: Picker,
+    /// Live value per sensor index, refreshed every tick while open.
+    pub values: Vec<Reading>,
+}
+
+impl Setup {
+    pub fn new(
+        sensors: &[Sensor],
+        shown: &[&Row],
+        cfg: &[SensorCfg],
+        disks: &[Disk],
+        disk_cfg: &[DiskCfg],
+        hidden_boxes: &[String],
+    ) -> Setup {
+        let boxes = crate::ui::BOXES
+            .iter()
+            .enumerate()
+            .map(|(i, (id, name))| Item {
+                src: Some(i),
+                id: id.to_string(),
+                on: !hidden_boxes.iter().any(|h| h == id),
+                label: None,
+                default: name.to_string(),
+                in_cfg: false,
+            })
+            .collect();
+        Setup {
+            tab: Tab::Sensors,
+            sensors: Picker::new(sensors, shown, cfg),
+            disks: Picker::for_disks(disks, disk_cfg),
+            boxes: Picker { items: boxes, cursor: 0, rename: None },
+            values: sensors.iter().map(Sensor::read).collect(),
+        }
+    }
+
+    pub fn list(&self) -> &Picker {
+        match self.tab {
+            Tab::Sensors => &self.sensors,
+            Tab::Disks => &self.disks,
+            Tab::Boxes => &self.boxes,
+        }
+    }
+
+    /// Box ids turned off, for config.
+    pub fn hidden_boxes(&self) -> Vec<String> {
+        self.boxes.items.iter().filter(|it| !it.on).map(|it| it.id.clone()).collect()
+    }
+
+    pub fn renaming(&self) -> bool {
+        self.list().rename.is_some()
+    }
+
+    pub fn key(&mut self, k: KeyEvent) -> Action {
+        if !self.renaming() {
+            let next = match (k.code, self.tab) {
+                (KeyCode::Tab, Tab::Sensors) | (KeyCode::BackTab, Tab::Boxes) => Some(Tab::Disks),
+                (KeyCode::Tab, Tab::Disks) | (KeyCode::BackTab, Tab::Sensors) => Some(Tab::Boxes),
+                (KeyCode::Tab, Tab::Boxes) | (KeyCode::BackTab, Tab::Disks) => Some(Tab::Sensors),
+                _ => None,
+            };
+            if let Some(t) = next {
+                self.tab = t;
+                return Action::None;
+            }
+        }
+        match self.tab {
+            Tab::Sensors => self.sensors.key(k),
+            Tab::Disks => self.disks.key(k),
+            // Boxes keep their fixed names and order.
+            Tab::Boxes if matches!(k.code, KeyCode::Char('r' | 'J' | 'K')) => Action::None,
+            Tab::Boxes => self.boxes.key(k),
+        }
+    }
+}
+
 pub struct Item {
-    /// None for a configured sensor that isn't present (kept on save unless turned off).
-    pub sensor: Option<usize>,
+    /// Index into the sensor or disk list; None for a configured one that isn't present
+    /// (kept on save unless turned off).
+    pub src: Option<usize>,
     pub id: String,
     pub on: bool,
     /// User label; None means the default.
     pub label: Option<String>,
     pub default: String,
-    /// Has a [[sensor]] entry already.
+    /// Has a config entry already.
     pub in_cfg: bool,
 }
 
@@ -31,8 +121,6 @@ pub struct Picker {
     pub cursor: usize,
     /// Rename buffer while `r` is active.
     pub rename: Option<String>,
-    /// Live value per sensor index, refreshed every tick while open.
-    pub values: Vec<Reading>,
 }
 
 pub enum Action {
@@ -53,7 +141,7 @@ impl Picker {
             seen[r.sensor] = true;
             let s = &sensors[r.sensor];
             items.push(Item {
-                sensor: Some(r.sensor),
+                src: Some(r.sensor),
                 id: s.id.clone(),
                 on: true,
                 label: cfg_label(s).or_else(|| (r.label != s.label).then(|| r.label.clone())),
@@ -64,7 +152,7 @@ impl Picker {
         for c in cfg {
             if !c.hidden && !sensors.iter().any(|s| s.matches(&c.id)) {
                 items.push(Item {
-                    sensor: None,
+                    src: None,
                     id: c.id.clone(),
                     on: true,
                     label: c.label.clone(),
@@ -76,7 +164,7 @@ impl Picker {
         for (i, s) in sensors.iter().enumerate() {
             if !seen[i] {
                 items.push(Item {
-                    sensor: Some(i),
+                    src: Some(i),
                     id: s.id.clone(),
                     on: false,
                     label: cfg_label(s),
@@ -85,7 +173,50 @@ impl Picker {
                 });
             }
         }
-        Picker { items, cursor: 0, rename: None, values: sensors.iter().map(Sensor::read).collect() }
+        Picker { items, cursor: 0, rename: None }
+    }
+
+    /// Config order first (hidden ones off, missing ones marked), then disks with no entry.
+    pub fn for_disks(disks: &[Disk], cfg: &[DiskCfg]) -> Picker {
+        let mut items = Vec::new();
+        let mut seen = vec![false; disks.len()];
+        for c in cfg {
+            match (0..disks.len()).find(|&i| !seen[i] && disks[i].mount == c.mount) {
+                Some(i) => {
+                    seen[i] = true;
+                    items.push(Item {
+                        src: Some(i),
+                        id: c.mount.clone(),
+                        on: !c.hidden,
+                        label: c.label.clone(),
+                        default: disks[i].label.clone(),
+                        in_cfg: true,
+                    });
+                }
+                None if !c.hidden => items.push(Item {
+                    src: None,
+                    id: c.mount.clone(),
+                    on: true,
+                    label: c.label.clone(),
+                    default: c.mount.clone(),
+                    in_cfg: true,
+                }),
+                None => {}
+            }
+        }
+        for (i, d) in disks.iter().enumerate() {
+            if !seen[i] {
+                items.push(Item {
+                    src: Some(i),
+                    id: d.mount.clone(),
+                    on: true,
+                    label: None,
+                    default: d.label.clone(),
+                    in_cfg: false,
+                });
+            }
+        }
+        Picker { items, cursor: 0, rename: None }
     }
 
     pub fn key(&mut self, k: KeyEvent) -> Action {
@@ -138,7 +269,7 @@ impl Picker {
     /// The [[sensor]] list to write, in order.
     pub fn entries(&self, sensors: &[Sensor]) -> Vec<SaveEntry> {
         let entry = |it: &Item, hidden: bool| {
-            let aliases = match it.sensor {
+            let aliases = match it.src {
                 Some(i) => vec![sensors[i].id.clone(), sensors[i].short.clone()],
                 None => vec![it.id.clone()],
             };
@@ -146,7 +277,7 @@ impl Picker {
         };
         let mut out = Vec::new();
         for it in &self.items {
-            let power = match it.sensor {
+            let power = match it.src {
                 Some(i) => sensors[i].kind == Kind::Power,
                 None => is_power_id(&it.id),
             };
@@ -154,17 +285,27 @@ impl Picker {
                 // Power shows anyway; no entry needed.
             } else if it.on {
                 out.push(entry(it, false));
-            } else if it.sensor.is_some() && (power || it.label.is_some()) {
+            } else if it.src.is_some() && (power || it.label.is_some()) {
                 // Power shows unless hidden; a renamed sensor keeps its label while off.
                 out.push(entry(it, true));
             }
         }
         // With no temp/fan entries the defaults would come back; one hidden entry prevents that.
         if !out.iter().any(|e| !is_power_id(&e.id))
-            && let Some(it) = self.items.iter().find(|it| it.sensor.is_some_and(|i| sensors[i].kind != Kind::Power))
+            && let Some(it) = self.items.iter().find(|it| it.src.is_some_and(|i| sensors[i].kind != Kind::Power))
         {
             out.push(SaveEntry { label: None, ..entry(it, true) });
         }
         out
+    }
+
+    /// The [[disk]] list to write: every present disk in order (so the order sticks), plus
+    /// missing ones still on.
+    pub fn disk_entries(&self) -> Vec<SaveEntry> {
+        self.items
+            .iter()
+            .filter(|it| it.src.is_some() || it.on)
+            .map(|it| SaveEntry { id: it.id.clone(), aliases: vec![it.id.clone()], label: it.label.clone(), hidden: !it.on })
+            .collect()
     }
 }
