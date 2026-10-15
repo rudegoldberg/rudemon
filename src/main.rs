@@ -24,12 +24,13 @@ use app::App;
 const USAGE: &str = "\
 rudemon - sensor-first live view of this machine's hardware
 
-usage: rudemon [--once [--color=auto|always|never]] [--list]
+usage: rudemon [--once [--color=auto|always|never]] [--list] [--watch=LABEL]
 
   (none)      live TUI
   --once      print one snapshot to stdout and exit
   --color=    for --once: auto (default, color when stdout is a terminal), always, never
   --list      list every detected sensor with its ID, raw label and value
+  --watch=    print one temp (by label or sensor ID) as whole °C, one line per refresh
   -h, --help  this help
   -V          version
 
@@ -40,6 +41,7 @@ enum Mode {
     Live,
     Once,
     List,
+    Watch,
 }
 
 #[derive(PartialEq)]
@@ -52,6 +54,7 @@ enum ColorMode {
 fn main() -> ExitCode {
     let mut mode = Mode::Live;
     let mut color = ColorMode::Auto;
+    let mut watch_name = String::new();
     for a in std::env::args().skip(1) {
         match a.as_str() {
             "--once" => mode = Mode::Once,
@@ -66,6 +69,10 @@ fn main() -> ExitCode {
             "-V" | "--version" => {
                 println!("rudemon {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
+            }
+            w if w.starts_with("--watch=") => {
+                mode = Mode::Watch;
+                watch_name = w["--watch=".len()..].to_string();
             }
             other => {
                 eprintln!("rudemon: unknown argument '{other}' (see --help)");
@@ -89,6 +96,7 @@ fn main() -> ExitCode {
 
     let result = match mode {
         Mode::Once => once(&cfg, color),
+        Mode::Watch => watch(&cfg, &watch_name),
         _ => live(&cfg),
     };
     match result {
@@ -119,6 +127,31 @@ fn once(cfg: &config::Config, color: ColorMode) -> io::Result<()> {
     ui::draw(&mut buf, area, &app, false);
 
     io::stdout().write_all(buffer_text(&buf, use_color).as_bytes())
+}
+
+/// One temp as whole °C (`-` when unreadable), one line per refresh, for the GNOME tray.
+/// Matches a temps row label first (case-insensitive), then any temp sensor ID.
+fn watch(cfg: &config::Config, name: &str) -> io::Result<()> {
+    let app = App::new(cfg, false);
+    let sensor = app
+        .temps
+        .iter()
+        .find(|r| r.label.eq_ignore_ascii_case(name))
+        .map(|r| &app.sensors[r.sensor])
+        .or_else(|| app.sensors.iter().find(|s| s.kind == sensors::Kind::Temp && s.matches(name)));
+    let Some(sensor) = sensor else {
+        let labels: Vec<&str> = app.temps.iter().map(|r| r.label.as_str()).collect();
+        return Err(io::Error::other(format!("no temp '{name}' (shown: {})", labels.join(", "))));
+    };
+    let mut out = io::stdout().lock();
+    loop {
+        match sensor.read() {
+            sensors::Reading::Value(v) => writeln!(out, "{}", v.round() as i64)?,
+            _ => writeln!(out, "-")?,
+        }
+        out.flush()?;
+        thread::sleep(Duration::from_millis(app.refresh_ms));
+    }
 }
 
 /// The buffer as lines of text, with truecolor SGR codes if `color`.

@@ -1,6 +1,11 @@
 #!/usr/bin/env -S gjs -m
-// rudemon as a GNOME app: a libadwaita window around a VTE terminal running the TUI.
-// The window has its own app ID, so the dock and Alt-Tab treat it as rudemon, not a terminal.
+// rudemon as a GNOME utility: the CPU temperature as a tray icon (via the AppIndicator
+// extension), and a libadwaita window around a VTE terminal running the TUI.
+// Left-click the icon shows or hides the window; right-click has Show/Hide and Quit.
+// The window only exists while shown: hiding it ends that rudemon.
+//
+//   rudemon-gnome          tray icon plus window
+//   rudemon-gnome --tray   tray icon only (login autostart)
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -11,8 +16,18 @@ import Vte from 'gi://Vte?version=3.91';
 import System from 'system';
 
 const APP_ID = 'wtf.rudegoldberg.Rudemon';
+const SENSOR = 'CPU'; // temps row label (or sensor ID) shown in the tray, see rudemon --watch
 const BG = '#222226'; // libadwaita's dark window colour, so the terminal and header bar match
 const FG = '#ffffff';
+
+// This script is usually run through the ~/.local/bin symlink; the tray icons live next to the real file.
+function scriptDir() {
+    let path = GLib.filename_from_uri(import.meta.url)[0];
+    if (GLib.file_test(path, GLib.FileTest.IS_SYMLINK))
+        path = GLib.file_read_link(path);
+    return GLib.path_get_dirname(path);
+}
+const TRAY_DIR = GLib.build_filenamev([scriptDir(), 'tray']);
 
 // The desktop session's PATH may not include ~/.local/bin, so check there too.
 function findRudemon() {
@@ -27,56 +42,319 @@ function rgba(s) {
     return c;
 }
 
-const app = new Adw.Application({application_id: APP_ID});
+const SNI_XML = `<node><interface name="org.kde.StatusNotifierItem">
+  <property name="Category" type="s" access="read"/>
+  <property name="Id" type="s" access="read"/>
+  <property name="Title" type="s" access="read"/>
+  <property name="Status" type="s" access="read"/>
+  <property name="IconName" type="s" access="read"/>
+  <property name="IconThemePath" type="s" access="read"/>
+  <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+  <property name="ItemIsMenu" type="b" access="read"/>
+  <property name="Menu" type="o" access="read"/>
+  <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+  <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+  <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+  <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+  <method name="ProvideXdgActivationToken"><arg type="s" direction="in"/></method>
+  <signal name="NewIcon"/>
+  <signal name="NewToolTip"/>
+</interface></node>`;
 
-app.connect('activate', () => {
-    const existing = app.get_active_window();
-    if (existing) {
-        existing.present();
-        return;
+const MENU_XML = `<node><interface name="com.canonical.dbusmenu">
+  <property name="Version" type="u" access="read"/>
+  <property name="TextDirection" type="s" access="read"/>
+  <property name="Status" type="s" access="read"/>
+  <property name="IconThemePath" type="as" access="read"/>
+  <method name="GetLayout">
+    <arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+    <arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/>
+  </method>
+  <method name="GetGroupProperties">
+    <arg type="ai" direction="in"/><arg type="as" direction="in"/><arg type="a(ia{sv})" direction="out"/>
+  </method>
+  <method name="GetProperty">
+    <arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/>
+  </method>
+  <method name="Event">
+    <arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/><arg type="u" direction="in"/>
+  </method>
+  <method name="EventGroup"><arg type="a(isvu)" direction="in"/><arg type="ai" direction="out"/></method>
+  <method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+  <method name="AboutToShowGroup">
+    <arg type="ai" direction="in"/><arg type="ai" direction="out"/><arg type="ai" direction="out"/>
+  </method>
+  <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal>
+  <signal name="ItemsPropertiesUpdated"><arg type="a(ia{sv})"/><arg type="a(ias)"/></signal>
+</interface></node>`;
+
+// Window size, kept across runs (not in config.toml, which is rudemon's own).
+const STATE_FILE = GLib.build_filenamev([GLib.get_user_config_dir(), 'rudemon', 'window.ini']);
+
+function loadSize() {
+    const kf = new GLib.KeyFile();
+    try {
+        kf.load_from_file(STATE_FILE, GLib.KeyFileFlags.NONE);
+        return [kf.get_integer('window', 'width'), kf.get_integer('window', 'height'),
+            kf.get_boolean('window', 'maximized')];
+    } catch (e) {
+        return [1100, 760, false];
+    }
+}
+
+function saveSize(win) {
+    const [width, height] = win.get_default_size(); // GTK keeps the unmaximized size here
+    const kf = new GLib.KeyFile();
+    kf.set_integer('window', 'width', width);
+    kf.set_integer('window', 'height', height);
+    kf.set_boolean('window', 'maximized', win.is_maximized());
+    try {
+        GLib.mkdir_with_parents(GLib.path_get_dirname(STATE_FILE), 0o755);
+        kf.save_to_file(STATE_FILE);
+    } catch (e) {
+        logError(e, 'saving window size');
+    }
+}
+
+const MENU_SHOW = 1, MENU_SEP = 2, MENU_QUIT = 3;
+
+class Rudemon {
+    constructor() {
+        this.app = new Adw.Application({application_id: APP_ID});
+        this.app.connect('startup', () => this._startup());
+        this.app.connect('activate', () => {
+            if (this.startHidden)
+                this.startHidden = false;
+            else
+                this.show();
+        });
+        this.app.connect('shutdown', () => this.watcher?.force_exit());
+        this.win = null;
+        this.temp = null;
+        this.menuRevision = 1;
     }
 
-    Adw.StyleManager.get_default().color_scheme = Adw.ColorScheme.FORCE_DARK;
+    run(argv) {
+        this.startHidden = argv.includes('--tray');
+        return this.app.run([System.programInvocationName]);
+    }
 
-    const term = new Vte.Terminal({
-        scrollback_lines: 0,
-        audible_bell: false,
-        hexpand: true,
-        vexpand: true,
-    });
-    const mono = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'})
-        .get_string('monospace-font-name');
-    term.set_font(Pango.FontDescription.from_string(mono));
-    term.set_colors(rgba(FG), rgba(BG), null);
+    _startup() {
+        this.app.hold(); // keep running with no window: the tray icon is the app
+        Adw.StyleManager.get_default().color_scheme = Adw.ColorScheme.FORCE_DARK;
+        this._exportTray();
+        this._watchTemp();
+    }
 
-    const view = new Adw.ToolbarView({content: term});
-    view.add_top_bar(new Adw.HeaderBar());
+    // --- window ---
 
-    const win = new Adw.ApplicationWindow({
-        application: app,
-        title: 'rudemon',
-        default_width: 1100,
-        default_height: 760,
-        content: view,
-    });
+    show() {
+        const token = this.token;
+        this.token = null;
+        if (this.win) {
+            if (token)
+                this.win.set_startup_id(token);
+            this.win.present();
+            return;
+        }
+        const term = new Vte.Terminal({scrollback_lines: 0, audible_bell: false, hexpand: true, vexpand: true});
+        const mono = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'}).get_string('monospace-font-name');
+        term.set_font(Pango.FontDescription.from_string(mono));
+        term.set_colors(rgba(FG), rgba(BG), null);
 
-    // q in rudemon ends the child; take the window with it.
-    term.connect('child-exited', () => win.close());
+        const view = new Adw.ToolbarView({content: term});
+        view.add_top_bar(new Adw.HeaderBar());
+        const [width, height, maximized] = loadSize();
+        const win = new Adw.ApplicationWindow({
+            application: this.app,
+            title: 'rudemon',
+            default_width: width,
+            default_height: height,
+            maximized,
+            content: view,
+        });
+        this.win = win;
+        // Closing destroys the window, which hangs up rudemon's terminal and ends it.
+        win.connect('close-request', () => {
+            saveSize(win);
+            this.win = null;
+            this._menuChanged();
+            return false;
+        });
+        // q in rudemon ends the child; take the window with it.
+        term.connect('child-exited', () => {
+            if (this.win === win)
+                win.close();
+        });
 
-    const bin = findRudemon();
-    if (bin) {
-        term.spawn_async(Vte.PtyFlags.DEFAULT, null, [bin], null,
-            GLib.SpawnFlags.DEFAULT, null, -1, null,
-            (_t, _pid, err) => {
-                if (err)
-                    term.feed(new TextEncoder().encode(`could not start ${bin}: ${err.message}\r\n`));
+        const bin = findRudemon();
+        if (bin) {
+            term.spawn_async(Vte.PtyFlags.DEFAULT, null, [bin], null, GLib.SpawnFlags.DEFAULT, null, -1, null,
+                (_t, _pid, err) => {
+                    if (err)
+                        term.feed(new TextEncoder().encode(`could not start ${bin}: ${err.message}\r\n`));
+                });
+        } else {
+            term.feed(new TextEncoder().encode('rudemon not found in PATH or ~/.local/bin (run install.sh)\r\n'));
+        }
+        if (token)
+            win.set_startup_id(token);
+        win.present();
+        term.grab_focus();
+        this._menuChanged();
+    }
+
+    toggle() {
+        if (this.win)
+            this.win.close();
+        else
+            this.show();
+    }
+
+    // --- temperature from rudemon --watch ---
+
+    _watchTemp() {
+        const bin = findRudemon();
+        if (!bin)
+            return;
+        try {
+            this.watcher = Gio.Subprocess.new([bin, `--watch=${SENSOR}`], Gio.SubprocessFlags.STDOUT_PIPE);
+        } catch (e) {
+            logError(e, 'rudemon --watch');
+            return;
+        }
+        const lines = new Gio.DataInputStream({base_stream: this.watcher.get_stdout_pipe()});
+        const next = () => lines.read_line_async(GLib.PRIORITY_DEFAULT, null, (s, res) => {
+            let line;
+            try {
+                [line] = s.read_line_finish_utf8(res);
+            } catch (e) {
+                line = null;
+            }
+            if (line === null) { // rudemon --watch exited
+                this._setTemp(null);
+                return;
+            }
+            const t = parseInt(line, 10);
+            this._setTemp(Number.isNaN(t) ? null : t);
+            next();
+        });
+        next();
+    }
+
+    _setTemp(t) {
+        if (t === this.temp)
+            return;
+        this.temp = t;
+        this.sni.emit_signal('NewIcon', null);
+        this.sni.emit_signal('NewToolTip', null);
+    }
+
+    _iconName() {
+        return this.temp === null ? 'rudemon-temp-none' : `rudemon-temp-${Math.max(0, Math.min(99, this.temp))}`;
+    }
+
+    // --- tray: StatusNotifierItem plus its dbusmenu ---
+
+    _exportTray() {
+        const self = this;
+        const conn = this.app.get_dbus_connection();
+
+        this.sni = Gio.DBusExportedObject.wrapJSObject(SNI_XML, {
+            get Category() { return 'Hardware'; },
+            get Id() { return 'rudemon'; },
+            get Title() { return 'rudemon'; },
+            get Status() { return 'Active'; },
+            get IconName() { return self._iconName(); },
+            get IconThemePath() { return TRAY_DIR; },
+            get ToolTip() {
+                const text = self.temp === null ? 'no reading' : `${SENSOR} ${self.temp}°C`;
+                return ['', [], 'rudemon', text];
+            },
+            get ItemIsMenu() { return false; },
+            get Menu() { return '/MenuBar'; },
+            Activate() { self.toggle(); },
+            SecondaryActivate() { self.toggle(); },
+            ContextMenu() {},
+            Scroll() {},
+            // Sent just before Activate; lets the window take focus on Wayland.
+            ProvideXdgActivationToken(token) { self.token = token; },
+        });
+        this.sni.export(conn, '/StatusNotifierItem');
+
+        const item = (id, props) => {
+            const p = {};
+            for (const [k, v] of Object.entries(props))
+                p[k] = typeof v === 'boolean' ? GLib.Variant.new_boolean(v) : GLib.Variant.new_string(v);
+            return [id, p];
+        };
+        const items = () => [
+            item(MENU_SHOW, {label: self.win ? 'Hide' : 'Show'}),
+            item(MENU_SEP, {type: 'separator'}),
+            item(MENU_QUIT, {label: 'Quit'}),
+        ];
+        const clicked = id => {
+            // Let the menu close before the window appears or the app goes.
+            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                if (id === MENU_SHOW)
+                    self.toggle();
+                else if (id === MENU_QUIT)
+                    self.app.quit();
+                return GLib.SOURCE_REMOVE;
             });
-    } else {
-        term.feed(new TextEncoder().encode('rudemon not found in PATH or ~/.local/bin (run install.sh)\r\n'));
+        };
+        this.menu = Gio.DBusExportedObject.wrapJSObject(MENU_XML, {
+            get Version() { return 3; },
+            get TextDirection() { return 'ltr'; },
+            get Status() { return 'normal'; },
+            get IconThemePath() { return []; },
+            GetLayout() {
+                const children = items().map(([id, p]) =>
+                    new GLib.Variant('(ia{sv}av)', [id, p, []]));
+                const root = {'children-display': GLib.Variant.new_string('submenu')};
+                return [self.menuRevision, [0, root, children]];
+            },
+            GetGroupProperties(ids) {
+                return items().filter(([id]) => ids.length === 0 || ids.includes(id));
+            },
+            GetProperty(id, name) {
+                const found = items().find(([i]) => i === id);
+                return found?.[1][name] ?? GLib.Variant.new_string('');
+            },
+            Event(id, event) {
+                if (event === 'clicked')
+                    clicked(id);
+            },
+            EventGroup(events) {
+                for (const [id, event] of events)
+                    if (event === 'clicked')
+                        clicked(id);
+                return [];
+            },
+            AboutToShow() { return false; },
+            AboutToShowGroup() { return [[], []]; },
+        });
+        this.menu.export(conn, '/MenuBar');
+
+        // Register now and again whenever the tray host (the AppIndicator extension) comes back.
+        Gio.bus_watch_name_on_connection(conn, 'org.kde.StatusNotifierWatcher', Gio.BusNameWatcherFlags.NONE,
+            () => conn.call('org.kde.StatusNotifierWatcher', '/StatusNotifierWatcher',
+                'org.kde.StatusNotifierWatcher', 'RegisterStatusNotifierItem',
+                new GLib.Variant('(s)', [conn.get_unique_name()]), null, Gio.DBusCallFlags.NONE, -1, null,
+                (c, res) => {
+                    try {
+                        c.call_finish(res);
+                    } catch (e) {
+                        logError(e, 'tray registration');
+                    }
+                }),
+            null);
     }
 
-    win.present();
-    term.grab_focus();
-});
+    _menuChanged() {
+        this.menuRevision++;
+        this.menu?.emit_signal('LayoutUpdated', new GLib.Variant('(ui)', [this.menuRevision, 0]));
+    }
+}
 
-app.run([System.programInvocationName, ...System.programArgs]);
+new Rudemon().run(System.programArgs);
