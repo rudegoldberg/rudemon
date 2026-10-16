@@ -145,11 +145,15 @@ fn watch(cfg: &config::Config, name: &str) -> io::Result<()> {
     };
     let mut out = io::stdout().lock();
     loop {
-        match sensor.read() {
-            sensors::Reading::Value(v) => writeln!(out, "{}", v.round() as i64)?,
-            _ => writeln!(out, "-")?,
+        let line = match sensor.read() {
+            sensors::Reading::Value(v) => format!("{}\n", v.round() as i64),
+            _ => "-\n".into(),
+        };
+        // The reader going away (tray app quit) is the normal way to stop.
+        match out.write_all(line.as_bytes()).and_then(|()| out.flush()) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+            r => r?,
         }
-        out.flush()?;
         thread::sleep(Duration::from_millis(app.refresh_ms));
     }
 }

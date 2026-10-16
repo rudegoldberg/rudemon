@@ -9,6 +9,7 @@ bin=$here/target/x86_64-unknown-linux-musl/release/rudemon
 share=${XDG_DATA_HOME:-$HOME/.local/share}
 
 [ -x "$bin" ] || echo "note: $bin isn't built yet (cargo build --release)" >&2
+python3 -c 'import Xlib' 2>/dev/null || echo "note: python3-xlib is missing; the window won't reopen where it was (dnf install python3-xlib)" >&2
 
 autostart=${XDG_CONFIG_HOME:-$HOME/.config}/autostart
 

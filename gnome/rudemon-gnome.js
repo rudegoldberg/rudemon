@@ -10,6 +10,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Gdk from 'gi://Gdk?version=4.0';
+import GdkX11 from 'gi://GdkX11?version=4.0';
 import Adw from 'gi://Adw?version=1';
 import Pango from 'gi://Pango';
 import Vte from 'gi://Vte?version=3.91';
@@ -17,8 +18,15 @@ import System from 'system';
 
 const APP_ID = 'wtf.rudegoldberg.Rudemon';
 const SENSOR = 'CPU'; // temps row label (or sensor ID) shown in the tray, see rudemon --watch
+const FONT_SHRINK = 1; // points below GNOME's monospace font size
 const BG = '#222226'; // libadwaita's dark window colour, so the terminal and header bar match
 const FG = '#ffffff';
+// Keep the window off the taskbar. Wayland has no way for an app to ask for that, so this runs
+// the window under XWayland and sets the X11 skip-taskbar hint, which dash-to-panel honours.
+const HIDE_FROM_TASKBAR = true;
+
+if (HIDE_FROM_TASKBAR)
+    GLib.setenv('GDK_BACKEND', 'x11', true);
 
 // This script is usually run through the ~/.local/bin symlink; the tray icons live next to the real file.
 function scriptDir() {
@@ -88,6 +96,23 @@ const MENU_XML = `<node><interface name="com.canonical.dbusmenu">
   <signal name="ItemsPropertiesUpdated"><arg type="a(ia{sv})"/><arg type="a(ias)"/></signal>
 </interface></node>`;
 
+// X11 window position through winpos.py; returns its output, or null if it failed.
+function winpos(op, win, ...xy) {
+    const surface = win.get_surface();
+    if (!(surface instanceof GdkX11.X11Surface))
+        return null;
+    try {
+        const proc = Gio.Subprocess.new(
+            ['python3', '-I', GLib.build_filenamev([scriptDir(), 'winpos.py']), op, `${surface.get_xid()}`, ...xy.map(String)],
+            Gio.SubprocessFlags.STDOUT_PIPE);
+        const [, out] = proc.communicate_utf8(null, null);
+        return proc.get_successful() ? out.trim() : null;
+    } catch (e) {
+        logError(e, `winpos ${op}`);
+        return null;
+    }
+}
+
 // Window size, kept across runs (not in config.toml, which is rudemon's own).
 const STATE_FILE = GLib.build_filenamev([GLib.get_user_config_dir(), 'rudemon', 'window.ini']);
 
@@ -147,19 +172,16 @@ class Rudemon {
     }
 
     // --- window ---
+    // Built once and hidden rather than destroyed. rudemon itself only runs while the window is
+    // shown: hiding ends it, showing starts a fresh one. Under X11 the position is put back by
+    // winpos.py, since the window manager places a re-shown window anew and GTK4 can't move it.
 
-    show() {
-        const token = this.token;
-        this.token = null;
-        if (this.win) {
-            if (token)
-                this.win.set_startup_id(token);
-            this.win.present();
-            return;
-        }
+    _build() {
         const term = new Vte.Terminal({scrollback_lines: 0, audible_bell: false, hexpand: true, vexpand: true});
         const mono = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'}).get_string('monospace-font-name');
-        term.set_font(Pango.FontDescription.from_string(mono));
+        const font = Pango.FontDescription.from_string(mono);
+        font.set_size(font.get_size() - FONT_SHRINK * Pango.SCALE);
+        term.set_font(font);
         term.set_colors(rgba(FG), rgba(BG), null);
 
         const view = new Adw.ToolbarView({content: term});
@@ -173,40 +195,90 @@ class Rudemon {
             maximized,
             content: view,
         });
-        this.win = win;
-        // Closing destroys the window, which hangs up rudemon's terminal and ends it.
+        if (HIDE_FROM_TASKBAR) {
+            win.connect('realize', () => {
+                const surface = win.get_surface();
+                if (surface instanceof GdkX11.X11Surface)
+                    surface.set_skip_taskbar_hint(true);
+            });
+            win.connect('map', () => {
+                if (this.pos)
+                    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                        winpos('set', win, ...this.pos);
+                        return GLib.SOURCE_REMOVE;
+                    });
+            });
+        }
         win.connect('close-request', () => {
-            saveSize(win);
-            this.win = null;
-            this._menuChanged();
-            return false;
+            this.hide();
+            return true;
         });
         // q in rudemon ends the child; take the window with it.
         term.connect('child-exited', () => {
-            if (this.win === win)
-                win.close();
+            this.pid = 0;
+            if (this.open)
+                this.hide();
         });
+        this.win = win;
+        this.term = term;
+        this.pid = 0;
+        this.open = false;
+    }
 
+    _start() {
+        const term = this.term;
+        term.reset(true, true);
         const bin = findRudemon();
-        if (bin) {
-            term.spawn_async(Vte.PtyFlags.DEFAULT, null, [bin], null, GLib.SpawnFlags.DEFAULT, null, -1, null,
-                (_t, _pid, err) => {
-                    if (err)
-                        term.feed(new TextEncoder().encode(`could not start ${bin}: ${err.message}\r\n`));
-                });
-        } else {
+        if (!bin) {
             term.feed(new TextEncoder().encode('rudemon not found in PATH or ~/.local/bin (run install.sh)\r\n'));
+            return;
         }
+        term.spawn_async(Vte.PtyFlags.DEFAULT, null, [bin], null, GLib.SpawnFlags.DEFAULT, null, -1, null,
+            (_t, pid, err) => {
+                this.pid = pid;
+                if (err)
+                    term.feed(new TextEncoder().encode(`could not start ${bin}: ${err.message}\r\n`));
+            });
+    }
+
+    shown() {
+        return this.open ?? false;
+    }
+
+    show() {
+        const token = this.token;
+        this.token = null;
+        if (!this.win)
+            this._build();
+        if (!this.shown() && this.pid === 0)
+            this._start();
+        this.open = true;
         if (token)
-            win.set_startup_id(token);
-        win.present();
-        term.grab_focus();
+            this.win.set_startup_id(token);
+        this.win.present();
+        this.term.grab_focus();
+        this._menuChanged();
+    }
+
+    hide() {
+        if (!this.shown())
+            return;
+        saveSize(this.win);
+        this.open = false;
+        if (HIDE_FROM_TASKBAR)
+            this.pos = winpos('get', this.win)?.split(' ').map(Number) ?? null;
+        this.win.set_visible(false);
+        // Hang up rudemon. Done explicitly because the terminal (and its pty) stays around,
+        // and Vte.Terminal.set_pty(null) crashes VTE 0.84.
+        if (this.pid > 0)
+            Gio.Subprocess.new(['kill', '-HUP', `${this.pid}`], Gio.SubprocessFlags.NONE);
+        this.pid = 0;
         this._menuChanged();
     }
 
     toggle() {
-        if (this.win)
-            this.win.close();
+        if (this.shown())
+            this.hide();
         else
             this.show();
     }
@@ -289,7 +361,7 @@ class Rudemon {
             return [id, p];
         };
         const items = () => [
-            item(MENU_SHOW, {label: self.win ? 'Hide' : 'Show'}),
+            item(MENU_SHOW, {label: self.shown() ? 'Hide' : 'Show'}),
             item(MENU_SEP, {type: 'separator'}),
             item(MENU_QUIT, {label: 'Quit'}),
         ];
