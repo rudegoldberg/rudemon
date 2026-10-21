@@ -52,7 +52,7 @@ impl App {
     pub fn new(cfg: &Config, sparks: bool) -> App {
         let sensors = sensors::scan();
         let (temps, fans, power) = select(&sensors, &cfg.sensors);
-        let mut usage = Usage::new(&cfg.disks);
+        let mut usage = Usage::new(&cfg.disks, &cfg.nets);
         usage.sample();
         App {
             header: header::read(&cfg.header),
@@ -102,6 +102,8 @@ impl App {
             &self.sensor_cfg,
             &self.usage.disks,
             &self.usage.disk_cfg,
+            &self.usage.nets,
+            &self.usage.net_cfg,
             &self.hidden_boxes,
         ));
     }
@@ -119,10 +121,12 @@ impl App {
     fn save_picker(&mut self) {
         let Some(p) = &self.picker else { return };
         let sensors = p.sensors.entries(&self.sensors);
-        let disks = p.disks.disk_entries();
+        let disks = p.disks.row_entries();
+        let nets = p.nets.row_entries();
         let boxes = p.hidden_boxes();
         let saved = config::save_sensors(&sensors)
             .and_then(|_| config::save_disks(&disks))
+            .and_then(|_| config::save_nets(&nets))
             .and_then(|_| config::save_boxes(&boxes))
             .and_then(|_| config::load());
         match saved {
@@ -130,6 +134,7 @@ impl App {
                 self.hidden_boxes = cfg.hidden_boxes;
                 self.reselect(&cfg.sensors);
                 self.usage.disk_cfg = cfg.disks;
+                self.usage.net_cfg = cfg.nets;
                 self.picker = None;
                 self.status = None;
             }

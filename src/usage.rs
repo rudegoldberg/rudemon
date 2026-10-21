@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::config::DiskCfg;
+use crate::config::RowCfg;
 use crate::sysfs::{drm_cards, file_name, is_suspended, list_dir, read_i64, read_str, read_u64};
 
 pub enum Gpu {
@@ -31,6 +31,25 @@ pub struct Disk {
     pub io_bps: Option<f64>,
 }
 
+/// Net bars scale to the recent peak, which halves this often and never drops below the floor.
+const NET_PEAK_HALF_LIFE: f64 = 15.0;
+const NET_PEAK_FLOOR: f64 = 1e6;
+
+/// A physical network interface, up or down.
+pub struct Net {
+    pub iface: String,
+    pub wifi: bool,
+    pub up: bool,
+    /// Link speed in Mb/s, when the driver reports one (wired only).
+    pub speed: Option<u64>,
+    /// Bytes per second since the last sample; None until there are two samples.
+    pub rx_bps: Option<f64>,
+    pub tx_bps: Option<f64>,
+    /// Bar scale: the decaying recent peak of each direction.
+    pub rx_peak: f64,
+    pub tx_peak: f64,
+}
+
 pub struct Usage {
     prev_cpu: Option<(u64, u64)>,
     freq_paths: Vec<PathBuf>,
@@ -39,7 +58,11 @@ pub struct Usage {
     /// Per device: (io_ticks ms, sectors read + written, when) at the last sample.
     prev_io: HashMap<String, (u64, u64, Instant)>,
     /// Config [[disk]] entries currently applied.
-    pub disk_cfg: Vec<DiskCfg>,
+    pub disk_cfg: Vec<RowCfg>,
+    /// Per interface: (rx bytes, tx bytes, when) at the last sample.
+    prev_net: HashMap<String, (u64, u64, Instant)>,
+    /// Config [[net]] entries currently applied.
+    pub net_cfg: Vec<RowCfg>,
 
     pub cpu_pct: f64,
     pub cpu_mhz: Option<f64>,
@@ -51,10 +74,12 @@ pub struct Usage {
     pub swap_total: u64,
     /// Every filesystem the row rule finds, shown or not.
     pub disks: Vec<Disk>,
+    /// Every physical interface, up or not.
+    pub nets: Vec<Net>,
 }
 
 impl Usage {
-    pub fn new(disk_cfg: &[DiskCfg]) -> Usage {
+    pub fn new(disk_cfg: &[RowCfg], net_cfg: &[RowCfg]) -> Usage {
         let freq_paths = list_dir("/sys/devices/system/cpu")
             .into_iter()
             .map(|p| p.join("cpufreq/scaling_cur_freq"))
@@ -71,6 +96,8 @@ impl Usage {
             sclk_path,
             prev_io: HashMap::new(),
             disk_cfg: disk_cfg.to_vec(),
+            prev_net: HashMap::new(),
+            net_cfg: net_cfg.to_vec(),
             cpu_pct: 0.0,
             cpu_mhz: None,
             load: [0.0; 3],
@@ -80,6 +107,7 @@ impl Usage {
             swap_used: 0,
             swap_total: 0,
             disks: Vec::new(),
+            nets: Vec::new(),
         }
     }
 
@@ -138,26 +166,91 @@ impl Usage {
             }
         }
         self.prev_io = stats.into_iter().map(|(dev, (t, s))| (dev, (t, s, now))).collect();
+
+        let old = std::mem::take(&mut self.nets);
+        let mut prev_net = HashMap::new();
+        for mut n in nets() {
+            let dir = PathBuf::from("/sys/class/net").join(&n.iface).join("statistics");
+            let (Some(rx), Some(tx)) = (read_u64(dir.join("rx_bytes")), read_u64(dir.join("tx_bytes"))) else {
+                self.nets.push(n);
+                continue;
+            };
+            if let Some(&(prx, ptx, at)) = self.prev_net.get(&n.iface) {
+                let secs = now.duration_since(at).as_secs_f64();
+                if secs > 0.0 {
+                    n.rx_bps = Some(rx.saturating_sub(prx) as f64 / secs);
+                    n.tx_bps = Some(tx.saturating_sub(ptx) as f64 / secs);
+                }
+                let decay = 0.5f64.powf(secs / NET_PEAK_HALF_LIFE);
+                if let Some(o) = old.iter().find(|o| o.iface == n.iface) {
+                    n.rx_peak = o.rx_peak * decay;
+                    n.tx_peak = o.tx_peak * decay;
+                }
+            }
+            n.rx_peak = n.rx_peak.max(n.rx_bps.unwrap_or(0.0)).max(NET_PEAK_FLOOR);
+            n.tx_peak = n.tx_peak.max(n.tx_bps.unwrap_or(0.0)).max(NET_PEAK_FLOOR);
+            prev_net.insert(n.iface.clone(), (rx, tx, now));
+            self.nets.push(n);
+        }
+        self.prev_net = prev_net;
     }
 
     /// Disk rows with their labels: config order first (hidden ones dropped), then the rest.
     pub fn shown_disks(&self) -> Vec<(&Disk, String)> {
-        let mut used = vec![false; self.disks.len()];
-        let mut out = Vec::new();
-        for c in &self.disk_cfg {
-            let Some(i) = (0..self.disks.len()).find(|&i| !used[i] && self.disks[i].mount == c.mount) else { continue };
-            used[i] = true;
-            if !c.hidden {
-                out.push((&self.disks[i], c.label.clone().unwrap_or_else(|| self.disks[i].label.clone())));
-            }
-        }
-        for (i, d) in self.disks.iter().enumerate() {
-            if !used[i] {
-                out.push((d, d.label.clone()));
-            }
-        }
+        shown(&self.disks, &self.disk_cfg, |d| &d.mount, |d| &d.label)
+    }
+
+    /// Interfaces that are up, with their labels, ordered like disks.
+    pub fn shown_nets(&self) -> Vec<(&Net, String)> {
+        let mut out = shown(&self.nets, &self.net_cfg, |n| &n.iface, |n| &n.iface);
+        out.retain(|(n, _)| n.up);
         out
     }
+}
+
+/// Rows with their labels: config order first (hidden ones dropped), then the rest.
+fn shown<'a, T>(
+    rows: &'a [T],
+    cfg: &[RowCfg],
+    id: impl Fn(&T) -> &String,
+    label: impl Fn(&T) -> &String,
+) -> Vec<(&'a T, String)> {
+    let mut used = vec![false; rows.len()];
+    let mut out = Vec::new();
+    for c in cfg {
+        let Some(i) = (0..rows.len()).find(|&i| !used[i] && *id(&rows[i]) == c.id) else { continue };
+        used[i] = true;
+        if !c.hidden {
+            out.push((&rows[i], c.label.clone().unwrap_or_else(|| label(&rows[i]).clone())));
+        }
+    }
+    for (i, r) in rows.iter().enumerate() {
+        if !used[i] {
+            out.push((r, label(r).clone()));
+        }
+    }
+    out
+}
+
+/// Physical interfaces (with a backing device), sorted by name.
+fn nets() -> Vec<Net> {
+    let mut out: Vec<Net> = list_dir("/sys/class/net")
+        .into_iter()
+        .filter(|p| p.join("device").exists())
+        .map(|p| Net {
+            iface: file_name(&p),
+            wifi: p.join("wireless").exists() || p.join("phy80211").exists(),
+            up: read_str(p.join("operstate")).as_deref() == Some("up"),
+            // -1 or EINVAL when the link is down or the driver doesn't know.
+            speed: read_i64(p.join("speed")).filter(|&s| s > 0).map(|s| s as u64),
+            rx_bps: None,
+            tx_bps: None,
+            rx_peak: NET_PEAK_FLOOR,
+            tx_peak: NET_PEAK_FLOOR,
+        })
+        .collect();
+    out.sort_by(|a, b| a.iface.cmp(&b.iface));
+    out
 }
 
 /// (total, idle) jiffies from the aggregate line of /proc/stat.

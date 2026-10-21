@@ -17,9 +17,10 @@ pub struct SensorCfg {
     pub hidden: bool,
 }
 
+/// A [[disk]] (id = mount) or [[net]] (id = iface) entry.
 #[derive(Clone)]
-pub struct DiskCfg {
-    pub mount: String,
+pub struct RowCfg {
+    pub id: String,
     pub label: Option<String>,
     pub hidden: bool,
 }
@@ -37,7 +38,8 @@ pub struct Config {
     pub refresh_ms: u64,
     pub theme: String,
     pub sensors: Vec<SensorCfg>,
-    pub disks: Vec<DiskCfg>,
+    pub disks: Vec<RowCfg>,
+    pub nets: Vec<RowCfg>,
     /// Box ids turned off in setup (see `ui::BOXES`).
     pub hidden_boxes: Vec<String>,
     pub header: HeaderCfg,
@@ -50,6 +52,7 @@ impl Default for Config {
             theme: "btop".into(),
             sensors: Vec::new(),
             disks: Vec::new(),
+            nets: Vec::new(),
             hidden_boxes: Vec::new(),
             header: HeaderCfg::default(),
         }
@@ -112,17 +115,23 @@ pub fn load() -> Result<Config, String> {
             });
         }
     }
-    if let Some(arr) = doc.get("disk").and_then(|i| i.as_array_of_tables()) {
-        for t in arr.iter() {
-            let Some(mount) = t.get("mount").and_then(|i| i.as_str()) else { continue };
-            cfg.disks.push(DiskCfg {
-                mount: mount.to_string(),
+    cfg.disks = rows(&doc, "disk", "mount");
+    cfg.nets = rows(&doc, "net", "iface");
+    Ok(cfg)
+}
+
+/// [[key]] entries identified by `field`.
+fn rows(doc: &DocumentMut, key: &str, field: &str) -> Vec<RowCfg> {
+    let Some(arr) = doc.get(key).and_then(|i| i.as_array_of_tables()) else { return Vec::new() };
+    arr.iter()
+        .filter_map(|t| {
+            Some(RowCfg {
+                id: t.get(field)?.as_str()?.to_string(),
                 label: t.get("label").and_then(|i| i.as_str()).map(String::from),
                 hidden: t.get("hidden").and_then(|i| i.as_bool()).unwrap_or(false),
-            });
-        }
-    }
-    Ok(cfg)
+            })
+        })
+        .collect()
 }
 
 /// Write refresh_ms and theme, keeping everything else (comments included) as is.
@@ -144,9 +153,9 @@ pub fn save_boxes(hidden: &[String]) -> Result<(), String> {
     write_doc(&doc)
 }
 
-/// One [[sensor]] or [[disk]] entry as the setup overlay wants it written.
+/// One [[sensor]], [[disk]] or [[net]] entry as the setup overlay wants it written.
 pub struct SaveEntry {
-    /// Sensor id or disk mount.
+    /// Sensor id, disk mount or interface.
     pub id: String,
     /// Values an existing entry may use for this item (a sensor's long and short form).
     pub aliases: Vec<String>,
@@ -160,6 +169,10 @@ pub fn save_sensors(entries: &[SaveEntry]) -> Result<(), String> {
 
 pub fn save_disks(entries: &[SaveEntry]) -> Result<(), String> {
     save_list("disk", "mount", entries)
+}
+
+pub fn save_nets(entries: &[SaveEntry]) -> Result<(), String> {
+    save_list("net", "iface", entries)
 }
 
 /// Replace the [[key]] list, matching entries on `field`. Existing entries are reused (comments

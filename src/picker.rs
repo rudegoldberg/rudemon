@@ -1,12 +1,12 @@
-//! Setup overlay: a sensors tab and a disks tab, each a list to toggle, rename and reorder,
-//! saved to config together.
+//! Setup overlay: sensors, disks and net tabs, each a list to toggle, rename and reorder, plus
+//! a boxes tab to toggle; saved to config together.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::Row;
-use crate::config::{DiskCfg, SaveEntry, SensorCfg};
+use crate::config::{RowCfg, SaveEntry, SensorCfg};
 use crate::sensors::{Kind, Reading, Sensor, is_power_id};
-use crate::usage::Disk;
+use crate::usage::{Disk, Net};
 
 const MAX_LABEL: usize = 24;
 
@@ -14,6 +14,7 @@ const MAX_LABEL: usize = 24;
 pub enum Tab {
     Sensors,
     Disks,
+    Net,
     Boxes,
 }
 
@@ -21,6 +22,7 @@ pub struct Setup {
     pub tab: Tab,
     pub sensors: Picker,
     pub disks: Picker,
+    pub nets: Picker,
     /// One item per box in `ui::BOXES` order; only toggled, never renamed or moved.
     pub boxes: Picker,
     /// Live value per sensor index, refreshed every tick while open.
@@ -33,7 +35,9 @@ impl Setup {
         shown: &[&Row],
         cfg: &[SensorCfg],
         disks: &[Disk],
-        disk_cfg: &[DiskCfg],
+        disk_cfg: &[RowCfg],
+        nets: &[Net],
+        net_cfg: &[RowCfg],
         hidden_boxes: &[String],
     ) -> Setup {
         let boxes = crate::ui::BOXES
@@ -51,7 +55,8 @@ impl Setup {
         Setup {
             tab: Tab::Sensors,
             sensors: Picker::new(sensors, shown, cfg),
-            disks: Picker::for_disks(disks, disk_cfg),
+            disks: Picker::for_rows(disks.iter().map(|d| (&d.mount, &d.label)), disk_cfg),
+            nets: Picker::for_rows(nets.iter().map(|n| (&n.iface, &n.iface)), net_cfg),
             boxes: Picker { items: boxes, cursor: 0, rename: None },
             values: sensors.iter().map(Sensor::read).collect(),
         }
@@ -61,6 +66,7 @@ impl Setup {
         match self.tab {
             Tab::Sensors => &self.sensors,
             Tab::Disks => &self.disks,
+            Tab::Net => &self.nets,
             Tab::Boxes => &self.boxes,
         }
     }
@@ -76,10 +82,11 @@ impl Setup {
 
     pub fn key(&mut self, k: KeyEvent) -> Action {
         if !self.renaming() {
-            let next = match (k.code, self.tab) {
-                (KeyCode::Tab, Tab::Sensors) | (KeyCode::BackTab, Tab::Boxes) => Some(Tab::Disks),
-                (KeyCode::Tab, Tab::Disks) | (KeyCode::BackTab, Tab::Sensors) => Some(Tab::Boxes),
-                (KeyCode::Tab, Tab::Boxes) | (KeyCode::BackTab, Tab::Disks) => Some(Tab::Sensors),
+            const ORDER: [Tab; 4] = [Tab::Sensors, Tab::Disks, Tab::Net, Tab::Boxes];
+            let i = ORDER.iter().position(|&t| t == self.tab).unwrap_or(0);
+            let next = match k.code {
+                KeyCode::Tab => Some(ORDER[(i + 1) % ORDER.len()]),
+                KeyCode::BackTab => Some(ORDER[(i + ORDER.len() - 1) % ORDER.len()]),
                 _ => None,
             };
             if let Some(t) = next {
@@ -90,6 +97,7 @@ impl Setup {
         match self.tab {
             Tab::Sensors => self.sensors.key(k),
             Tab::Disks => self.disks.key(k),
+            Tab::Net => self.nets.key(k),
             // Boxes keep their fixed names and order.
             Tab::Boxes if matches!(k.code, KeyCode::Char('r' | 'J' | 'K')) => Action::None,
             Tab::Boxes => self.boxes.key(k),
@@ -176,42 +184,44 @@ impl Picker {
         Picker { items, cursor: 0, rename: None }
     }
 
-    /// Config order first (hidden ones off, missing ones marked), then disks with no entry.
-    pub fn for_disks(disks: &[Disk], cfg: &[DiskCfg]) -> Picker {
+    /// Disk or net rows as (id, default label). Config order first (hidden ones off, missing
+    /// ones marked), then rows with no entry.
+    pub fn for_rows<'a>(rows: impl Iterator<Item = (&'a String, &'a String)>, cfg: &[RowCfg]) -> Picker {
+        let rows: Vec<_> = rows.collect();
         let mut items = Vec::new();
-        let mut seen = vec![false; disks.len()];
+        let mut seen = vec![false; rows.len()];
         for c in cfg {
-            match (0..disks.len()).find(|&i| !seen[i] && disks[i].mount == c.mount) {
+            match (0..rows.len()).find(|&i| !seen[i] && *rows[i].0 == c.id) {
                 Some(i) => {
                     seen[i] = true;
                     items.push(Item {
                         src: Some(i),
-                        id: c.mount.clone(),
+                        id: c.id.clone(),
                         on: !c.hidden,
                         label: c.label.clone(),
-                        default: disks[i].label.clone(),
+                        default: rows[i].1.clone(),
                         in_cfg: true,
                     });
                 }
                 None if !c.hidden => items.push(Item {
                     src: None,
-                    id: c.mount.clone(),
+                    id: c.id.clone(),
                     on: true,
                     label: c.label.clone(),
-                    default: c.mount.clone(),
+                    default: c.id.clone(),
                     in_cfg: true,
                 }),
                 None => {}
             }
         }
-        for (i, d) in disks.iter().enumerate() {
+        for (i, (id, default)) in rows.iter().enumerate() {
             if !seen[i] {
                 items.push(Item {
                     src: Some(i),
-                    id: d.mount.clone(),
+                    id: id.to_string(),
                     on: true,
                     label: None,
-                    default: d.label.clone(),
+                    default: default.to_string(),
                     in_cfg: false,
                 });
             }
@@ -299,9 +309,9 @@ impl Picker {
         out
     }
 
-    /// The [[disk]] list to write: every present disk in order (so the order sticks), plus
-    /// missing ones still on.
-    pub fn disk_entries(&self) -> Vec<SaveEntry> {
+    /// The [[disk]] or [[net]] list to write: every present row in order (so the order
+    /// sticks), plus missing ones still on.
+    pub fn row_entries(&self) -> Vec<SaveEntry> {
         self.items
             .iter()
             .filter(|it| it.src.is_some() || it.on)
