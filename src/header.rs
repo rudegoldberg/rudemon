@@ -116,12 +116,16 @@ fn cpu() -> (String, Option<String>) {
     let mut threads = 0;
     let mut cores = HashSet::new();
     let mut phys = String::new();
+    let (mut intel, mut family, mut cpu_model) = (false, None, None);
     for line in info.lines() {
         let Some((k, v)) = line.split_once(':') else { continue };
         let (k, v) = (k.trim(), v.trim());
         match k {
             "processor" => threads += 1,
             "model name" if model.is_none() => model = Some(v.to_string()),
+            "vendor_id" => intel = v == "GenuineIntel",
+            "cpu family" if family.is_none() => family = v.parse::<u32>().ok(),
+            "model" if cpu_model.is_none() => cpu_model = v.parse::<u32>().ok(),
             "physical id" => phys = v.to_string(),
             "core id" => {
                 cores.insert((phys.clone(), v.to_string()));
@@ -145,8 +149,42 @@ fn cpu() -> (String, Option<String>) {
         .split_whitespace()
         .filter(|w| !matches!(*w, "AMD" | "Intel" | "Core" | "Processor") && !w.ends_with("-Core"))
         .collect();
+    let mut name = name.join(" ");
+    if intel && family == Some(6)
+        && let Some(c) = cpu_model.and_then(intel_codename)
+    {
+        name = format!("{name} {c}");
+    }
     let cores = if cores.is_empty() { threads } else { cores.len() };
-    (format!("{} {cores}C/{threads}T", name.join(" ")), igpu)
+    (format!("{name} {cores}C/{threads}T"), igpu)
+}
+
+/// Intel family 6 model → codename, from the kernel's intel-family.h. Models shared across
+/// generations (0x8E/0x9E: Kaby/Coffee/Whiskey/Comet Lake by stepping) are left out.
+fn intel_codename(model: u32) -> Option<&'static str> {
+    Some(match model {
+        0x2A | 0x2D => "Sandy Bridge",
+        0x3A | 0x3E => "Ivy Bridge",
+        0x3C | 0x3F | 0x45 | 0x46 => "Haswell",
+        0x3D | 0x47 | 0x4F | 0x56 => "Broadwell",
+        0x4E | 0x5E | 0x55 => "Skylake",
+        0x66 => "Cannon Lake",
+        0xA5 | 0xA6 => "Comet Lake",
+        0x7D | 0x7E | 0x6A | 0x6C => "Ice Lake",
+        0x8C | 0x8D => "Tiger Lake",
+        0xA7 => "Rocket Lake",
+        0x97 | 0x9A => "Alder Lake",
+        0xBE => "Alder Lake-N",
+        0xB7 | 0xBA | 0xBF => "Raptor Lake",
+        0xAA | 0xAC => "Meteor Lake",
+        0xBD => "Lunar Lake",
+        0xC5 | 0xC6 => "Arrow Lake",
+        0x37 | 0x4C | 0x4D => "Silvermont",
+        0x5C | 0x5F => "Goldmont",
+        0x7A => "Goldmont Plus",
+        0x86 | 0x96 | 0x9C => "Tremont",
+        _ => return None,
+    })
 }
 
 /// "AMD Radeon 780M Graphics" → "Radeon 780M", but keep "Radeon Graphics" as is.
@@ -237,9 +275,10 @@ fn pci_name(vendor: u16, device: u16) -> Option<String> {
             {
                 return Some(n[a + 1..b].to_string());
             }
-            // "Haswell-ULT Integrated Graphics Controller" → "Haswell-ULT iGPU"
+            // "Haswell-ULT Integrated Graphics Controller": the codename is in the CPU field, and
+            // the marketing name (HD 4400 etc.) depends on the CPU SKU, so just "Intel iGPU".
             if let Some(s) = n.strip_suffix(" Integrated Graphics Controller") {
-                return Some(format!("{s} iGPU"));
+                return Some(if vendor == 0x8086 { "Intel iGPU".to_string() } else { format!("{s} iGPU") });
             }
             return Some(n.to_string());
         }
