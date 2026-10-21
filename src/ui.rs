@@ -42,7 +42,7 @@ pub fn heights(app: &App, width: u16) -> Heights {
     let lines = |rows: usize| if two_col(width) { rows } else { rows * 2 } as u16;
     let disks = if app.shows("disks") { app.usage.shown_disks().len() } else { 0 };
     Heights {
-        header: if app.shows("header") { 4 } else { 0 },
+        header: if app.shows("header") { 3 + app.header.hw_lines().len() as u16 } else { 0 },
         usage: if app.shows("usage") { 2 + lines(usage_cells(app).len()) } else { 0 },
         disks: if disks > 0 { 2 + lines(disks) } else { 0 },
         sensors: if sensor_rows > 0 { 2 + sensor_rows as u16 } else { 0 },
@@ -188,7 +188,9 @@ fn draw_header(buf: &mut Buffer, area: Rect, app: &App) {
     let inner = draw_box(buf, area, title, Some(app.uptime.clone()), t.cpu_box, t);
     let fg = Style::new().fg(t.fg);
     put(buf, inner, inner.x + 1, inner.y, &format!("{}  ·  kernel {}", h.distro, h.kernel), fg);
-    put(buf, inner, inner.x + 1, inner.y + 1, &h.hw.join(" · "), fg);
+    for (i, line) in h.hw_lines().iter().enumerate() {
+        put(buf, inner, inner.x + 1, inner.y + 1 + i as u16, line, fg);
+    }
 }
 
 // ---------- usage and disks ----------

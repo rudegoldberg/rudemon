@@ -24,6 +24,15 @@ pub struct DiskCfg {
     pub hidden: bool,
 }
 
+/// `[header]`: facts the hardware doesn't report without root.
+#[derive(Default)]
+pub struct HeaderCfg {
+    /// Replaces the detected DDR generation, e.g. "DDR3L".
+    pub ram_type: Option<String>,
+    /// `[header.gpu]`: PCI `vendor:device` (hex, e.g. "1002:6600") → display name.
+    pub gpu: Vec<(String, String)>,
+}
+
 pub struct Config {
     pub refresh_ms: u64,
     pub theme: String,
@@ -31,6 +40,7 @@ pub struct Config {
     pub disks: Vec<DiskCfg>,
     /// Box ids turned off in setup (see `ui::BOXES`).
     pub hidden_boxes: Vec<String>,
+    pub header: HeaderCfg,
 }
 
 impl Default for Config {
@@ -41,6 +51,7 @@ impl Default for Config {
             sensors: Vec::new(),
             disks: Vec::new(),
             hidden_boxes: Vec::new(),
+            header: HeaderCfg::default(),
         }
     }
 }
@@ -81,6 +92,15 @@ pub fn load() -> Result<Config, String> {
     }
     if let Some(arr) = doc.get("hidden_boxes").and_then(|i| i.as_array()) {
         cfg.hidden_boxes = arr.iter().filter_map(|v| v.as_str()).map(String::from).collect();
+    }
+    if let Some(h) = doc.get("header").and_then(|i| i.as_table_like()) {
+        cfg.header.ram_type = h.get("ram_type").and_then(|i| i.as_str()).map(String::from);
+        if let Some(g) = h.get("gpu").and_then(|i| i.as_table_like()) {
+            cfg.header.gpu = g
+                .iter()
+                .filter_map(|(k, v)| Some((k.to_ascii_lowercase(), v.as_str()?.to_string())))
+                .collect();
+        }
     }
     if let Some(arr) = doc.get("sensor").and_then(|i| i.as_array_of_tables()) {
         for t in arr.iter() {

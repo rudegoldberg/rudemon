@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::config::DiskCfg;
-use crate::sysfs::{drm_cards, is_suspended, list_dir, read_i64, read_str, read_u64};
+use crate::sysfs::{drm_cards, file_name, is_suspended, list_dir, read_i64, read_str, read_u64};
 
 pub enum Gpu {
     Off,
@@ -76,7 +76,7 @@ impl Usage {
             load: [0.0; 3],
             gpu: None,
             mem_used: 0,
-            mem_total: 0,
+            mem_total: installed_ram(),
             swap_used: 0,
             swap_total: 0,
             disks: Vec::new(),
@@ -117,9 +117,9 @@ impl Usage {
             }
         });
 
-        let (total, avail) = meminfo();
-        self.mem_total = total;
-        self.mem_used = total.saturating_sub(avail);
+        // Total is installed RAM, so memory the kernel reserves counts as used.
+        let (_, avail) = meminfo();
+        self.mem_used = self.mem_total.saturating_sub(avail);
         let (st, su) = swaps();
         self.swap_total = st;
         self.swap_used = su;
@@ -172,6 +172,23 @@ fn cpu_stat() -> Option<(u64, u64)> {
 }
 
 /// (MemTotal, MemAvailable) in bytes.
+/// Installed RAM from online memory blocks, which unlike MemTotal includes what the kernel
+/// reserves. Falls back to MemTotal when the kernel has no memory block sysfs.
+pub fn installed_ram() -> u64 {
+    let block = read_str("/sys/devices/system/memory/block_size_bytes")
+        .and_then(|b| u64::from_str_radix(&b, 16).ok())
+        .unwrap_or(0);
+    let online = list_dir("/sys/devices/system/memory")
+        .iter()
+        .filter(|p| file_name(p).starts_with("memory"))
+        .filter(|p| read_str(p.join("online")).as_deref() == Some("1"))
+        .count() as u64;
+    match block * online {
+        0 => meminfo().0,
+        b => b,
+    }
+}
+
 pub fn meminfo() -> (u64, u64) {
     let s = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let get = |key: &str| {

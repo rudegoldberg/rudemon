@@ -55,7 +55,7 @@ impl App {
         let mut usage = Usage::new(&cfg.disks);
         usage.sample();
         App {
-            header: header::read(),
+            header: header::read(&cfg.header),
             uptime: header::uptime(),
             sensors,
             temps,

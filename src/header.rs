@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 use std::fs;
 
+use crate::config::HeaderCfg;
 use crate::sensors::model_short;
-use crate::sysfs::{drm_cards, file_name, is_suspended, list_dir, read_str, read_u64};
+use crate::sysfs::{drm_cards, file_name, list_dir, read_str, read_u64};
 
 const GIB: f64 = 1073741824.0;
 
@@ -14,11 +15,29 @@ pub struct Header {
     pub bios: Option<String>,
     pub distro: String,
     pub kernel: String,
-    /// CPU, GPU, RAM, disks.
-    pub hw: Vec<String>,
+    pub cpu: String,
+    pub gpus: Vec<String>,
+    pub ram: String,
+    pub disks: Vec<String>,
 }
 
-pub fn read() -> Header {
+impl Header {
+    /// Hardware lines: one, or two with disks on their own when there are 2+ GPUs or 3+ disks.
+    pub fn hw_lines(&self) -> Vec<String> {
+        let mut hw: Vec<&str> = vec![&self.cpu];
+        hw.extend(self.gpus.iter().map(String::as_str));
+        hw.push(&self.ram);
+        let disks = self.disks.iter().map(String::as_str);
+        if self.gpus.len() >= 2 || self.disks.len() >= 3 {
+            vec![hw.join(" · "), disks.collect::<Vec<_>>().join(" · ")]
+        } else {
+            hw.extend(disks);
+            vec![hw.join(" · ")]
+        }
+    }
+}
+
+pub fn read(cfg: &HeaderCfg) -> Header {
     let host = read_str("/proc/sys/kernel/hostname").unwrap_or_else(|| "localhost".into());
 
     let dmi = |f: &str| read_str(format!("/sys/class/dmi/id/{f}")).filter(|v| !is_junk(v));
@@ -44,13 +63,10 @@ pub fn read() -> Header {
     let kernel = kernel.strip_suffix(&format!(".{}", std::env::consts::ARCH)).unwrap_or(&kernel).to_string();
 
     let (cpu, igpu) = cpu();
-    let mut hw = vec![cpu];
-    let (gpu, carveout) = gpu(igpu);
-    hw.extend(gpu);
-    hw.push(ram(carveout));
-    hw.extend(disks());
+    let (gpus, carveout) = gpu(igpu, &cfg.gpu);
+    let ram = ram(carveout, cfg.ram_type.as_deref());
 
-    Header { host, machine, bios, distro, kernel, hw }
+    Header { host, machine, bios, distro, kernel, cpu, gpus, ram, disks: disks() }
 }
 
 pub fn uptime() -> String {
@@ -143,9 +159,10 @@ fn clean_gpu(g: &str) -> String {
     }
 }
 
-/// (header GPU text, VRAM carve-out bytes to add to RAM). Every GPU, boot GPU first, joined
-/// with " + ". `igpu` is the APU's GPU as named in the CPU string; its VRAM is the carve-out.
-fn gpu(igpu: Option<String>) -> (Option<String>, u64) {
+/// (one header item per GPU, VRAM carve-out bytes to add to RAM). Boot GPU first. `igpu` is
+/// the APU's GPU as named in the CPU string; its VRAM is the carve-out. `names_cfg` renames
+/// by PCI `vendor:device`, for display only.
+fn gpu(igpu: Option<String>, names_cfg: &[(String, String)]) -> (Vec<String>, u64) {
     let mut cards = drm_cards();
     cards.sort_by_key(|d| read_str(d.join("boot_vga")).as_deref() != Some("1"));
     let mut names = Vec::new();
@@ -154,11 +171,13 @@ fn gpu(igpu: Option<String>) -> (Option<String>, u64) {
         let id = |f: &str| read_str(card.join(f)).and_then(|v| u16::from_str_radix(v.trim_start_matches("0x"), 16).ok());
         let (Some(v), Some(d)) = (id("vendor"), id("device")) else { continue };
         let Some(name) = amdgpu_name(v, d, id("revision")).or_else(|| pci_name(v, d)) else { continue };
-        // Reading memory info from a suspended dGPU would wake it.
-        let vram = if is_suspended(card) { None } else { read_u64(card.join("mem_info_vram_total")) };
+        let pci = format!("{v:04x}:{d:04x}");
+        let shown = names_cfg.iter().find(|(k, _)| *k == pci).map_or(&name, |(_, n)| n);
+        // A cached value on amdgpu, so reading it doesn't wake a suspended dGPU.
+        let vram = read_u64(card.join("mem_info_vram_total"));
         names.push(match vram {
-            Some(b) => format!("{name} {}", gib(b)),
-            None => name.clone(),
+            Some(b) => format!("{shown} {}", gib(b)),
+            None => shown.clone(),
         });
         vrams.push((name, vram));
     }
@@ -174,7 +193,7 @@ fn gpu(igpu: Option<String>) -> (Option<String>, u64) {
     if names.is_empty() {
         names.extend(igpu);
     }
-    ((!names.is_empty()).then(|| names.join(" + ")), carveout)
+    (names, carveout)
 }
 
 /// Marketing name from libdrm's amdgpu.ids, keyed by device and revision (AMD only).
@@ -228,29 +247,21 @@ fn pci_name(vendor: u16, device: u16) -> Option<String> {
     None
 }
 
-/// Installed RAM from online memory blocks plus the GPU carve-out, and DDR generation.
-fn ram(carveout: u64) -> String {
-    let block = read_str("/sys/devices/system/memory/block_size_bytes")
-        .and_then(|b| u64::from_str_radix(&b, 16).ok())
-        .unwrap_or(0);
-    let online = list_dir("/sys/devices/system/memory")
-        .iter()
-        .filter(|p| file_name(p).starts_with("memory"))
-        .filter(|p| read_str(p.join("online")).as_deref() == Some("1"))
-        .count() as u64;
-    let mut installed = block * online;
-    if installed == 0 {
-        installed = crate::usage::meminfo().0;
-    }
+/// Installed RAM from online memory blocks plus the GPU carve-out, and DDR generation
+/// (`ram_type` from config if set).
+fn ram(carveout: u64, ram_type: Option<&str>) -> String {
+    let installed = crate::usage::installed_ram();
     let names: Vec<String> = list_dir("/sys/class/hwmon").iter().filter_map(|p| read_str(p.join("name"))).collect();
-    let ddr = if names.iter().any(|n| n == "spd5118") {
-        " DDR5"
+    let ddr = if let Some(t) = ram_type {
+        t
+    } else if names.iter().any(|n| n == "spd5118") {
+        "DDR5"
     } else if names.iter().any(|n| n == "jc42") {
-        " DDR4"
+        "DDR4"
     } else {
-        ""
+        return gib(installed + carveout);
     };
-    format!("{}{ddr}", gib(installed + carveout))
+    format!("{} {ddr}", gib(installed + carveout))
 }
 
 fn disks() -> Vec<String> {
