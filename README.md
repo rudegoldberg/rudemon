@@ -4,6 +4,10 @@ Sensor-first, single-screen live view of a Linux machine's hardware in the termi
 fans, power, CPU/GPU/RAM/VRAM usage, disks and network, with btop themes. Optionally a GNOME
 app around it, with the CPU temperature as a tray icon.
 
+![rudemon in its GNOME window on an AMD mini PC](docs/gnome-window.png)
+
+![rudemon in a terminal on an older laptop, with another theme](docs/terminal.png)
+
 ## Build
 
 Needs Rust and the musl target. The binary is static, so one build runs on any x86_64 Linux,
@@ -102,9 +106,16 @@ never by `hwmonN`.
 
 ## Hardware notes
 
+- Used on two machines so far, the ones in the screenshots: an AMD Ryzen mini PC on Fedora and a
+  Haswell laptop with Intel and Radeon graphics on AlmaLinux. Other hardware may need fixes.
 - Sensors come from hwmon, so a chip only shows up if its kernel driver is loaded. Some
   boards need an out-of-tree driver: the IT8613E needs the DKMS `it87` from
   frankcrawford/it87. SATA drive temps need `drivetemp`, which some distro kernels (RHEL/Alma)
   don't ship.
 - Nothing needs root. A few things are root-only on Linux (the memory type on DDR3/DDR4 machines
   without SPD sensors, exact GPU retail names), and that's what `[header]` is for.
+
+## License
+
+[MIT](LICENSE). The built-in default theme is from [btop](https://github.com/aristocratos/btop),
+which is under [Apache-2.0](licenses/btop-Apache-2.0.txt).
